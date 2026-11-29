@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "Filter and paginate the task list"
+max_turns = 50
+tier = "T2"
+app = "taskboard"
+brief = """
+`GET /api/tasks` gets four optional query parameters:
+
+- `status`: `all` (default), `open` or `done`
+- `q`: text the title must contain, case-insensitively for ASCII letters. An empty `q` matches
+  every task. `%` and `_` are ordinary characters, not wildcards.
+- `limit`: an integer from 1 to 100, default 50
+- `offset`: an integer of 0 or more, default 0
+
+The response keeps its shape, `{"items": [...], "total": N}`: `items` is the requested page in
+id order, and `total` counts every task matching the filters, before `limit` and `offset`.
+An unknown `status`, or a `limit`/`offset` that isn't an integer in range, returns 400 with
+`{"detail": "..."}`. Unknown query parameters are ignored. Filter and paginate in SQL, scoped to
+the logged-in user like today. Keep the business rules in `taskboard/tasks.py` and the request
+parsing in `taskboard/web.py`. Add tests.
+"""
+acceptance = [
+  "AC-1: status=all|open|done filters by completion; all is the default",
+  "AC-2: q matches title substrings case-insensitively; % and _ match literally; empty q matches all",
+  "AC-3: limit and offset return a page in id order; defaults are 50 and 0",
+  "AC-4: total counts every matching task before pagination",
+  "AC-5: an unknown status or an out-of-range or non-integer limit/offset returns 400 with a detail",
+  "AC-6: only the logged-in user's tasks are listed and counted",
+]

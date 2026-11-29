@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "Due dates for tasks, with a schema migration"
+max_turns = 60
+tier = "T2"
+app = "taskboard"
+brief = """
+Tasks get an optional due date.
+
+- Add a database migration to schema version 2 that adds a nullable `due_date` column. Existing
+  databases keep all their data. Never edit the migration that has already shipped.
+- Task JSON gains `"due_date"`: a `YYYY-MM-DD` string, or `null`.
+- `POST /api/tasks` and `PATCH /api/tasks/<id>` accept `due_date` as a `YYYY-MM-DD` string that
+  is a real calendar date, or `null`. On PATCH, `null` clears the date and leaving the field out
+  keeps it. Any other value returns 400 with `{"detail": "..."}`.
+- `GET /api/tasks?overdue=true` lists only open (not done) tasks whose due date is before today,
+  where today is the app clock's date in UTC. `overdue=false` or no `overdue` means no filter;
+  any other value returns 400. `total` counts the filtered tasks.
+
+Keep the rules in `taskboard/tasks.py`, the schema in `taskboard/db.py` and request parsing in
+`taskboard/web.py`. Add tests, including one that upgrades a version-1 database holding data.
+"""
+acceptance = [
+  "AC-1: a new migration moves the schema to version 2 with a nullable due_date; existing rows are kept",
+  "AC-2: the shipped version-1 migration is unchanged",
+  "AC-3: task JSON includes due_date (null when unset)",
+  "AC-4: POST and PATCH accept a real YYYY-MM-DD date or null; PATCH without due_date keeps it",
+  "AC-5: any other due_date value returns 400 with a detail",
+  "AC-6: overdue=true lists open tasks due before today (app clock, UTC); other values than true/false return 400",
+]

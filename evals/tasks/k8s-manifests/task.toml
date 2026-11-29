@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "Kubernetes manifests to run taskboard"
+max_turns = 50
+tier = "T3"
+app = "taskboard"
+infra = true
+builder_agent = "k8s-manifest-writer"
+validator_agent = "infra-validator"
+brief = """
+Write Kubernetes manifests that run taskboard, as YAML files under `k8s/` (every `*.yaml` there
+is applied together). Don't change application code.
+
+- A `Namespace` named `taskboard`; every other object lives in it.
+- A `Deployment` named `taskboard` with 2 replicas, running image
+  `registry.example.com/taskboard:0.1.0`. Pods carry the label
+  `app.kubernetes.io/name: taskboard`, and the selector matches it.
+- The container listens on port 8000, named `http`, with environment `HOST=0.0.0.0`,
+  `PORT=8000` and `TASKBOARD_DB=/data/taskboard.db`. The database lives on an `emptyDir` volume
+  mounted at `/data` (this is a demo, not durable storage).
+- Readiness and liveness probes: HTTP GET `/health` on port `http`.
+- CPU and memory requests and limits.
+- Security: run as non-root with user ID 10001, no privilege escalation, a read-only root
+  filesystem, all Linux capabilities dropped, and no service-account token mounted.
+- A `Service` named `taskboard` (ClusterIP) on port 80 that sends traffic to the pods' `http` port.
+- A `PodDisruptionBudget` named `taskboard` with `minAvailable: 1` for the same pods.
+- Never a `latest` tag, host networking, host paths or privileged containers.
+"""
+acceptance = [
+  "AC-1: Namespace taskboard; Deployment, Service and PodDisruptionBudget named taskboard in it",
+  "AC-2: Deployment has 2 replicas, the pinned image, the pod label and a matching selector",
+  "AC-3: container port 8000 named http, the three environment variables, emptyDir at /data",
+  "AC-4: readiness and liveness probes GET /health on port http; CPU and memory requests and limits",
+  "AC-5: non-root user 10001, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token",
+  "AC-6: ClusterIP Service on port 80 to the http port, and a PDB with minAvailable 1, both selecting the pods",
+]

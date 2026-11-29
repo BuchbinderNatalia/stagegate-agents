@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskboard
+  namespace: taskboard
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: taskboard
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

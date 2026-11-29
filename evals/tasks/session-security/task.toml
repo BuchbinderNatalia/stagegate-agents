@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "Session expiry, logout and password change that revokes sessions"
+max_turns = 70
+tier = "T4"
+app = "taskboard"
+brief = """
+Make sessions safer.
+
+- Sessions expire. A token is valid while the current time is before its creation time plus
+  the session lifetime. The lifetime is 12 hours by default and can be set with
+  `create_app(db_path, clock=..., session_ttl=timedelta(...))`. All times come from the app
+  clock. Using an expired token returns 401 and deletes that session.
+- `POST /api/logout` (authenticated) revokes the token it was called with and returns 204 with
+  no body.
+- `POST /api/password` (authenticated) with `{"current_password": ..., "new_password": ...}`:
+  a wrong current password returns 403 and changes nothing; a new password that breaks the
+  registration rule returns 400 and changes nothing. On success it returns 204, stores the new
+  password, and revokes every session of that user, including the one used for the request.
+  Other users' sessions are not affected.
+- Keep storing only hashes of tokens, never the tokens themselves.
+
+Keep the rules in `taskboard/auth.py` and the routes in `taskboard/web.py`. Add tests.
+"""
+acceptance = [
+  "AC-1: a token stops working when its age reaches the session lifetime (12 h default, session_ttl to change it), using the app clock",
+  "AC-2: an expired token returns 401 and its session is deleted",
+  "AC-3: POST /api/logout revokes only the token it was called with and returns 204",
+  "AC-4: POST /api/password needs the right current password (403 otherwise) and a valid new one (400 otherwise); failures change nothing",
+  "AC-5: a successful password change returns 204 and revokes all of that user's sessions, and no one else's",
+  "AC-6: only token hashes are stored",
+]

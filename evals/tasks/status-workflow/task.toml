@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "Replace the done flag with a status workflow, backwards compatible"
+max_turns = 70
+tier = "T4"
+app = "taskboard"
+brief = """
+Replace the `done` flag with a status, without breaking existing clients.
+
+- A task's `status` is `todo`, `in_progress` or `done`.
+- Add a migration to schema version 2 that replaces the `done` column with a `status` column:
+  TEXT, NOT NULL, default `todo`, and a CHECK that only allows the three values. Existing tasks
+  become `done` if they were done, otherwise `todo`. Every other piece of data is kept (ids,
+  owners, titles, created_at). Afterwards the `tasks` table has no `done` column, so there is
+  one source of truth. Never edit the migration that has already shipped.
+- Task JSON gains `"status"` and keeps `"done"`, which is true exactly when the status is `done`.
+- `POST /api/tasks` accepts an optional `status` (default `todo`).
+- `PATCH /api/tasks/<id>` accepts `status`, and still accepts `done`: `done: true` sets `done`,
+  `done: false` sets `todo`. If a request sends both and they disagree, return 400; if they
+  agree, accept it. A request that returns 400 changes nothing.
+- Any other status value returns 400 with `{"detail": "..."}`.
+
+Keep the rules in `taskboard/tasks.py` and the schema in `taskboard/db.py`. Add tests, including
+one that upgrades a version-1 database holding done and open tasks.
+"""
+acceptance = [
+  "AC-1: a new migration moves the schema to version 2: status replaces done, backfilled (done -> done, open -> todo), all other data kept",
+  "AC-2: the tasks table has no done column afterwards; status is NOT NULL, defaults to todo and is CHECK-constrained",
+  "AC-3: the shipped version-1 migration is unchanged",
+  "AC-4: task JSON has status and done (true exactly when status is done)",
+  "AC-5: POST accepts an optional status (default todo); PATCH accepts status, and done true/false maps to done/todo",
+  "AC-6: conflicting status and done, or an unknown status, return 400 and change nothing",
+]
