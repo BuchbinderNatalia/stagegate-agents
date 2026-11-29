@@ -351,6 +351,103 @@ def test_live_mode_needs_a_budget(tmp_path: Path) -> None:
     assert p.returncode == 2 and "--budget" in p.stderr
 
 
+def no_credits_for(*models: str) -> dict[str, str]:
+    return dict(os.environ, FAKE_CLAUDE_API_ERROR_MODELS=",".join(models))
+
+
+def test_api_errors_are_not_scored(tmp_path: Path) -> None:
+    p = run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "year-range",
+        "--arm",
+        "fable-high",
+        "--arm",
+        "stagegate-sonnet",
+        env=no_credits_for("claude-fable-5-2"),
+    )
+    assert p.returncode == 1
+    rs = {r["arm"]: r for r in results(tmp_path)["results"]}
+    fable = rs["fable-high"]
+    assert fable["infra_error"] and not fable["accepted"]
+    assert "model_requires_usage_credits" in fable["error"]
+    assert rs["stagegate-sonnet"]["accepted"] and not rs["stagegate-sonnet"]["infra_error"]
+    summary = (run_dir(tmp_path) / "summary.md").read_text()
+    assert "| fable-high |" not in summary and "| stagegate-sonnet | 1 |" in summary
+    assert "Not scored: 1 run(s) hit an API error" in summary
+    assert "NOT SCORED  fable-high/year-range/1" in p.stdout
+
+
+def test_a_refused_escalation_is_not_scored(tmp_path: Path) -> None:
+    env = no_credits_for("claude-fable-5-2") | {evalrun.STUB_CRITICAL_FIRST: "1"}
+    run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate", env=env)
+    r = results(tmp_path)["results"][0]
+    assert r["infra_error"] and r["escalated"] and "fix1" in r["error"]
+
+
+def test_repeated_api_errors_stop_the_batch(tmp_path: Path) -> None:
+    p = run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "year-range",
+        "--arm",
+        "fable-high",
+        "--runs",
+        "5",
+        env=no_credits_for("claude-fable-5-2"),
+    )
+    assert p.returncode == 1
+    data = results(tmp_path)
+    assert len(data["results"]) == 3 and all(r["infra_error"] for r in data["results"])
+    assert "model_requires_usage_credits" in data["meta"]["stopped_by_api_errors"]
+    assert "Stopped after repeated API errors" in (run_dir(tmp_path) / "summary.md").read_text()
+
+
+def test_resume_reruns_what_the_api_refused(tmp_path: Path) -> None:
+    run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "remove-book",
+        "--arm",
+        "fable-high",
+        env=no_credits_for("claude-fable-5-2"),
+    )
+    out = run_dir(tmp_path)
+    p = run_eval(tmp_path, "--resume", str(out))
+    assert p.returncode == 0, p.stdout + p.stderr
+    rs = results(tmp_path)["results"]
+    assert len(rs) == 1 and rs[0]["accepted"] and not rs[0]["infra_error"]
+    assert len((out / "results.jsonl").read_text().splitlines()) == 2  # both records kept
+    assert len(evalrun.load_results(out / "results.jsonl")) == 1  # the latest one wins
+    assert (out / "work" / "fable-high--remove-book-1.previous-1" / "single.out.json").exists()
+
+
+def test_model_check() -> None:
+    env = no_credits_for("claude-fable-5-2")
+    problems, cost = evalrun.check_models(
+        ["claude-sonnet-5-5", "claude-fable-5-2"], str(evalrun.FAKE_CLAUDE), env
+    )
+    assert cost == 0.0 and len(problems) == 1
+    assert problems[0].startswith("claude-fable-5-2: 429 model_requires_usage_credits")
+
+
+def test_needed_models() -> None:
+    arms, judge = evalrun.load_arms(ROOT / "evals" / "arms.toml")
+    picked = [arms[a] for a in ("stagegate", "stagegate-escalate-opus", "sonnet-single")]
+    assert evalrun.needed_models(picked, judge) == ["claude-opus-5-5", "claude-sonnet-5-5"]
+    assert evalrun.needed_models([arms["stagegate"]], None) == []
+
+
+def test_every_session_is_told_nobody_will_answer() -> None:
+    task = evalrun.load_tasks(ROOT / "evals" / "tasks", "csv-export")[0]
+    for prompt in (evalrun.builder_prompt(task), evalrun.single_prompt(task)):
+        assert evalrun.HEADLESS in prompt
+    assert "instead of stopping to ask" in evalrun.HEADLESS
+
+
 def test_live_mode_refuses_tasks_it_cannot_grade(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     shutil.copytree(ROOT / "evals" / "tasks" / "csv-export", tasks / "csv-export")
