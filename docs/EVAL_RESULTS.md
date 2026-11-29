@@ -65,10 +65,44 @@ grades correctly, not how good the agents are, and it runs in CI. All five tasks
 tests also confirm the harness fails what it should: a broken solution, work committed on `main`,
 and the untouched app against every task's hidden tests.
 
+## Comparing setups ("arms")
+
+The results above measure one setup. To find out where cheaper models are enough, the harness
+can run several setups ("arms", defined in [`evals/arms.toml`](../evals/arms.toml)) on the same
+tasks and grade them all the same way:
+
+- **pipeline arms** run the three stagegate sessions, with a model and effort per role. Optional
+  fix loops and **escalation** re-run the builder, on the same model or a stronger one, while the
+  validator still reports Critical findings.
+- **single arms** run one plain Claude Code session, with no stagegate agents, hooks or
+  `CLAUDE.md`, given the same brief and acceptance criteria. Every arm keeps the same sandbox.
+
+Since this change a run is **accepted** when discipline, suite and hidden tests pass *and* a fixed
+**grading judge** (Claude Opus 5.5 by default) reports 0 Critical findings. The judge reviews the
+diff in a neutral copy of the repository with every stagegate file removed, so it can't tell which
+arm produced the change, and it only runs when the other checks passed. Each task also has
+**stricter hidden tests**; an accepted run that fails them counts as an **escaped defect**.
+Pipeline runs still record the v0.1 `passed` result for comparison with the table above, which
+was measured before the judge existed.
+
+The report gives, per arm: accepted runs with a 95% confidence interval, escaped defects, cost per
+run, **cost per accepted change** (everything spent, retries included, divided by accepted runs)
+with a bootstrap interval, escalations, turns, time and prompt-cache hit rate, plus a per-task
+table and the cost split by model. A session that ran on a different model than its arm asked for
+is flagged.
+
+Safety rails for live runs: `--budget` is required, and the harness stops starting runs once that
+API-equivalent spend is reached (each session also gets `--max-budget-usd` for what's left).
+Runs are interleaved in a random, recorded order (`--seed`), so a slow hour or a model update hits
+every arm alike. `--resume` continues an interrupted run directory. Each session's exact CLI flags
+are saved next to its output.
+
 ## Reproduce
 
 ```bash
-python evals/run.py --stub                       # free, offline
-python evals/run.py --task csv-export --runs 1   # one live run (your Claude login, local only)
-python evals/run.py --runs 3 --yes               # all tasks, 3 runs each
+python evals/run.py --stub                                  # free, offline
+python evals/run.py --list-arms
+python evals/run.py --task csv-export --runs 1 --budget 1   # one live run (your login, local only)
+python evals/run.py --runs 3 --budget 10 --yes              # all tasks, 3 runs each
+python evals/run.py --arm fable-high --arm stagegate-sonnet --runs 3 --budget 20
 ```
