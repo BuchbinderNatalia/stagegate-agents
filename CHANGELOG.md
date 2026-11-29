@@ -5,6 +5,20 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Evals compare setups ("arms", `evals/arms.toml`): stagegate pipelines with a model and effort
+  per role, fix loops and escalation to a stronger model, and single plain Claude Code sessions.
+- A blind grading judge, stricter hidden tests that count escaped defects, and a report with cost
+  per accepted change, 95% confidence intervals, cost by model and model-mismatch warnings.
+- Live evals need `--budget` and stop starting runs when it's reached; `--seed` interleaves runs
+  in a recorded order; `--resume` continues an interrupted run.
+
+### Changed
+- An eval run is now **accepted** only if the grading judge also reports 0 Critical findings
+  (`--no-judge` skips it). Pipeline runs still record the v0.1 `passed` result.
+
 ## [0.1.0] - 2026-11-20
 
 First public release, extracted from the delivery pipeline of

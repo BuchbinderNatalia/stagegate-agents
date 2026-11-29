@@ -23,7 +23,8 @@ python evals/run.py --stub   # the eval harness, offline and free
 ```
 
 Live tests and evals use your own Claude Code login and run **locally only**:
-`STAGEGATE_LIVE=1 pytest tests/live` and `python evals/run.py --task csv-export`.
+`STAGEGATE_LIVE=1 pytest tests/live` and
+`python evals/run.py --task csv-export --budget 1` (a live eval needs a spending cap).
 
 ## Guidelines
 
