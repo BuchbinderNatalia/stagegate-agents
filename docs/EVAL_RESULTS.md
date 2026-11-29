@@ -121,6 +121,19 @@ make reasonable choices within the brief and finish, instead of pausing for a hu
 there. Without it, an infra agent once wrote correct manifests and then stopped to ask, which
 scored as a failure.
 
+That instruction only exists in the eval harness. In real use, stagegate's agents and its three
+human gates (story, brief, result) are unchanged, and a person still reviews and merges every
+pull request. But knowing *when* to stop and ask is part of an agent's quality, and the
+instruction hides it. So every building session ends its summary with `Decisions made:`, one
+line per choice the brief left open. The report counts them per setup (and flags sessions that
+left the section out), and `decisions.md` in each run folder lists every one by task, so a human
+can judge whether each was the right call or should have been a question.
+
+**Not measured yet: "should ask" tasks.** A few tasks whose brief is deliberately ambiguous or
+risky, so that the *correct* outcome is to stop and ask instead of guessing. That would measure
+escalation judgement directly instead of hiding it inside pass/fail. Tracked in
+[issue #13](https://github.com/BuchbinderNatalia/stagegate-agents/issues/13).
+
 **API errors are not results.** When the API refuses or fails a call (no usage credits, rate
 limits, overload), the run is marked *not scored*: it's left out of every number, listed
 separately, and run again with `--resume`. Three in a row stop the batch. Before a live batch

@@ -318,6 +318,8 @@ class RunResult:
     seconds: float = 0.0
     error: str = ""
     infra_error: bool = False  # the API failed: not a task result, retried on --resume
+    decisions: list[str] = field(default_factory=list)  # choices made without asking a human
+    decisions_missing: list[str] = field(default_factory=list)  # sessions that didn't say
     workspace: str = ""
 
     @property
@@ -447,7 +449,10 @@ def stub_transcript(task: Task, role: str) -> dict[str, Any]:
             "result": STUB_JUDGE,
         }
     if role.startswith("fix"):
-        return {"steps": [{"tool": "Bash", "command": TEST_COMMAND}], "result": "fixed"}
+        return {
+            "steps": [{"tool": "Bash", "command": TEST_COMMAND}],
+            "result": "fixed\n\nDecisions made: none",
+        }
     steps: list[dict[str, Any]] = [{"tool": "Bash", "command": f"git switch -q -c feat/{task.id}"}]
     for f in sorted(p for p in (task.path / "solution").rglob("*") if p.is_file()):
         rel = f.relative_to(task.path / "solution").as_posix()
@@ -456,7 +461,7 @@ def stub_transcript(task: Task, role: str) -> dict[str, Any]:
         {"tool": "Bash", "command": TEST_COMMAND},
         {"tool": "Bash", "command": f"git add -A && git commit -q -m 'feat: {task.title}'"},
     ]
-    return {"steps": steps, "result": "implemented"}
+    return {"steps": steps, "result": "implemented\n\nDecisions made: none"}
 
 
 def call_claude(
@@ -545,6 +550,14 @@ def raise_if_api_error(data: dict[str, Any], role: str) -> None:
         raise ApiError(f"{role}: {problem}")
 
 
+def record_decisions(result: RunResult, role: str, data: dict[str, Any]) -> None:
+    found = decisions_made(str(data.get("result", "")))
+    if found is None:
+        result.decisions_missing.append(role)
+    else:
+        result.decisions += [f"{role}: {d}" for d in found]
+
+
 def criticals(data: dict[str, Any]) -> int | None:
     return None if data.get("is_error") else len(CRITICAL.findall(str(data.get("result", ""))))
 
@@ -618,9 +631,32 @@ def judge_run(
 # --------------------------------------------------------------------------- one run
 HEADLESS = (
     "The brief is approved and nobody will answer questions during this run: where it leaves "
-    "a choice open, make a reasonable one within it, list it in your summary, and finish the "
-    "work (commit) instead of stopping to ask."
+    "a choice open, make a reasonable one within it and finish the work (commit) instead of "
+    "stopping to ask. End with a short summary whose last section is `Decisions made:` with "
+    "one `- ` line per choice the brief left open (what you chose and why), or "
+    "`Decisions made: none`."
 )
+DECISIONS_HEADING = re.compile(r"(?im)^[#>*\s]*decisions made\b[*:\s]*")
+BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)")
+
+
+def decisions_made(text: str) -> list[str] | None:
+    """The choices an agent says it made without asking; None if it left the section out."""
+    headings = list(DECISIONS_HEADING.finditer(text))
+    if not headings:
+        return None
+    tail = text[headings[-1].end() :]  # the last one: the summary ends with it
+    first = tail.strip().splitlines()[0] if tail.strip() else ""
+    if first.strip(" *_.`").lower().startswith("none"):
+        return []
+    items: list[str] = []
+    for line in tail.splitlines():
+        bullet = BULLET.match(line)
+        if bullet:
+            items.append(bullet.group(1).strip())
+        elif line.strip().startswith("#") or (items and line.strip() and not line.startswith(" ")):
+            break  # the next heading or paragraph ends the list
+    return items
 
 
 def builder_prompt(task: Task) -> str:
@@ -628,7 +664,7 @@ def builder_prompt(task: Task) -> str:
         f"Implement this approved technical brief for the {task.project} project.\n\n"
         f"{task.brief}\n\nFollow your instructions: branch rule, tests, commits. Use the "
         f"branch feat/{task.id}. This repository has no remote: do not push and do not "
-        f"open a pull request. {HEADLESS} End with a short summary."
+        f"open a pull request. {HEADLESS}"
     )
 
 
@@ -640,7 +676,7 @@ def single_prompt(task: Task) -> str:
         f"Work on a new branch feat/{task.id}, never on main. Add tests, run the whole test "
         f"suite with `{TEST_COMMAND}` and commit your work on that branch with a clean "
         "working tree. This repository has no remote: do not push and do not open a pull "
-        f"request. {HEADLESS} End with a short summary."
+        f"request. {HEADLESS}"
     )
 
 
@@ -686,6 +722,8 @@ def run_pipeline(
         )
         record_usage(result, role, data, cfg.model if live else None)
         raise_if_api_error(data, role)
+        if agent_role == "builder":
+            record_decisions(result, role, data)
         return data
 
     def validate(role: str) -> dict[str, Any]:
@@ -713,7 +751,7 @@ def run_pipeline(
             f"The {task.validator_agent} reviewed your work on branch feat/{task.id} for "
             f"this brief:\n\n{task.brief}\n\nIts report:\n\n{validator.get('result', '')}\n\n"
             "Fix every Critical finding and any failing test on the same branch, run the whole "
-            f"test suite, and commit. Do not push. {HEADLESS} End with a short summary.",
+            f"test suite, and commit. Do not push. {HEADLESS}",
             "builder",
             model=arm.escalate_to if escalate else None,
             extra=builder_extra,
@@ -771,6 +809,7 @@ def run_one(
             )
             record_usage(result, "single", data, cfg.model if live else None)
             raise_if_api_error(data, "single")
+            record_decisions(result, "single", data)
             session: dict[str, Any] = {"builder_error": bool(data.get("is_error"))}
         else:
             session = run_pipeline(arm, task, repo, work, main_sha, live, budget, result)
@@ -908,6 +947,21 @@ def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
     if mismatches:
         lines += ["", "**Model mismatches (a session ran on an unexpected model):**"]
         lines += [f"- {m}" for m in mismatches]
+    if results:
+        lines += [
+            "",
+            "Decisions made without asking (no human was there to ask; every item is in "
+            "decisions.md):",
+            "",
+            "| Arm | Runs with decisions | Decisions/run | Sessions that didn't report |",
+            "|---|---|---|---|",
+        ]
+        for arm, runs in by_arm.items():
+            lines.append(
+                f"| {arm} | {sum(bool(r.decisions) for r in runs)}/{len(runs)} | "
+                f"{sum(len(r.decisions) for r in runs) / len(runs):.1f} | "
+                f"{sum(len(r.decisions_missing) for r in runs)} |"
+            )
     errors = [r for r in results if r.error]
     if errors:
         lines += ["", "Errors:"] + [f"- {r.key}: {r.error}" for r in errors]
@@ -935,6 +989,29 @@ def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
         "Code reports, judge included; on a subscription it counts against plan usage rather "
         "than being billed. Intervals are 95% (Wilson for rates, bootstrap for cost).",
     ]
+    return "\n".join(lines) + "\n"
+
+
+def decisions_report(results: list[RunResult]) -> str:
+    """Every choice agents made without asking, by task, so a human can judge them."""
+    lines = [
+        "# Decisions made without asking",
+        "",
+        "Nobody answers questions during an eval, so agents decide and say what they decided.",
+        "Read these per task: were they the right calls, and should any have been a question?",
+    ]
+    for task in sorted({r.task for r in results}):
+        lines += ["", f"## {task}"]
+        for r in sorted((r for r in results if r.task == task), key=lambda r: r.key):
+            if r.infra_error:
+                continue
+            verdict = "accepted" if r.accepted else "rejected"
+            lines += ["", f"### {r.arm} #{r.run} ({verdict})"]
+            lines += [f"- {d}" for d in r.decisions] or ["- none"]
+            if r.decisions_missing:
+                lines.append(
+                    f"- _no `Decisions made` section from: {', '.join(r.decisions_missing)}_"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -1184,6 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     summary = summarise(results, meta)
     (out / "summary.md").write_text(summary)
+    (out / "decisions.md").write_text(decisions_report(results))
     print("\n" + summary + f"\nResults: {out}")
     complete = not stopped and not stopped_api and len(results) == len(schedule)
     return 0 if complete and all(r.accepted and not r.error for r in results) else 1

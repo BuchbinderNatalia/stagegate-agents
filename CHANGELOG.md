@@ -30,6 +30,9 @@ All notable changes are listed here. The format follows
   they need can be used.
 - Evals: every session is told the brief is approved and nobody will answer, so agents finish
   instead of pausing for a human. Progress is printed as each run ends.
+- Evals record the decisions agents made without asking: each building session ends with a
+  `Decisions made:` section, the report counts them per setup and flags sessions that left it
+  out, and `decisions.md` lists every one by task for a human to judge.
 
 ### Changed
 - An eval run is now **accepted** only if the grading judge also reports 0 Critical findings
