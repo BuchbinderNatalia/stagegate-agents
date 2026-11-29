@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 title = "Validate ISBN-13 numbers"
 max_turns = 40
+tier = "T1"
 brief = """
 `Catalog.add` must reject invalid ISBNs. Add `InvalidIsbnError`, a subclass of ValueError,
 in bookshelf/catalog.py and export it from the `bookshelf` package. An ISBN is valid when,

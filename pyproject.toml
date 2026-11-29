@@ -57,3 +57,7 @@ ignore = ["S101", "S603", "S607"]  # asserts in tests; subprocess calls are inte
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S"]
+"evals/tasks/*/hidden*_test.py" = ["S"]  # hidden acceptance tests are tests too
+# Reference solutions are app code (examples/*/ lints them with its own config). Their SQL
+# builds WHERE clauses from fixed fragments with bound values, which S608 cannot tell apart.
+"evals/tasks/*/solution/**" = ["S608"]

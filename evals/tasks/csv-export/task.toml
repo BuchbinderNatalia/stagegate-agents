@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 title = "Export the catalogue as CSV"
 max_turns = 40
+tier = "T1"
 brief = """
 Add a module bookshelf/export.py with one function:
 

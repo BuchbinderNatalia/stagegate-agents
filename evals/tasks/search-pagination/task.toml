@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 title = "Paginate search results"
 max_turns = 40
+tier = "T1"
 brief = """
 Extend `Catalog.search(text: str, limit: int | None = None, offset: int = 0) -> list[Book]`
 in bookshelf/catalog.py. Matching and order stay as today; then it skips `offset` results and
