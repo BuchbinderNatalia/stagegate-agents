@@ -116,6 +116,32 @@ with a bootstrap interval, escalations, turns, time and prompt-cache hit rate, p
 table and the cost split by model. A session that ran on a different model than its arm asked for
 is flagged.
 
+Every session's prompt says the brief is approved and nobody will answer questions, so agents
+make reasonable choices within the brief and finish, instead of pausing for a human who isn't
+there. Without it, an infra agent once wrote correct manifests and then stopped to ask, which
+scored as a failure.
+
+That instruction only exists in the eval harness. In real use, stagegate's agents and its three
+human gates (story, brief, result) are unchanged, and a person still reviews and merges every
+pull request. But knowing *when* to stop and ask is part of an agent's quality, and the
+instruction hides it. So every building session ends its summary with `Decisions made:`, one
+line per choice the brief left open. The report counts them per setup (and flags sessions that
+left the section out), and `decisions.md` in each run folder lists every one by task, so a human
+can judge whether each was the right call or should have been a question.
+
+**Not measured yet: "should ask" tasks.** A few tasks whose brief is deliberately ambiguous or
+risky, so that the *correct* outcome is to stop and ask instead of guessing. That would measure
+escalation judgement directly instead of hiding it inside pass/fail. Tracked in
+[issue #13](https://github.com/BuchbinderNatalia/stagegate-agents/issues/13).
+
+**API errors are not results.** When the API refuses or fails a call (no usage credits, rate
+limits, overload), the run is marked *not scored*: it's left out of every number, listed
+separately, and run again with `--resume`. Three in a row stop the batch. Before a live batch
+starts, a one-line call to every model it needs checks that each can be used. On a subscription
+some models may be billed from usage credits instead of plan usage, and this check catches that
+up front. (A first pilot learned this the hard way: every call to one model was refused, and an
+earlier version of the harness scored those refusals as failed tasks.)
+
 Safety rails for live runs: `--budget` is required, and the harness stops starting runs once that
 API-equivalent spend is reached (each session also gets `--max-budget-usd` for what's left).
 Runs are interleaved in a random, recorded order (`--seed`), so a slow hour or a model update hits

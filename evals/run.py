@@ -51,6 +51,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from collections.abc import Iterable
@@ -85,6 +86,7 @@ TOKEN_KEYS = {
     "cache_read": "cache_read_input_tokens",
     "cache_creation": "cache_creation_input_tokens",
 }
+MAX_API_ERRORS_IN_A_ROW = 3  # then the batch stops: retrying more won't help
 # Stub-only: the first validation reports a Critical finding, to exercise fix loops.
 STUB_CRITICAL_FIRST = "STAGEGATE_EVAL_STUB_CRITICAL_FIRST"
 
@@ -315,6 +317,9 @@ class RunResult:
     escalated: bool = False
     seconds: float = 0.0
     error: str = ""
+    infra_error: bool = False  # the API failed: not a task result, retried on --resume
+    decisions: list[str] = field(default_factory=list)  # choices made without asking a human
+    decisions_missing: list[str] = field(default_factory=list)  # sessions that didn't say
     workspace: str = ""
 
     @property
@@ -444,7 +449,10 @@ def stub_transcript(task: Task, role: str) -> dict[str, Any]:
             "result": STUB_JUDGE,
         }
     if role.startswith("fix"):
-        return {"steps": [{"tool": "Bash", "command": TEST_COMMAND}], "result": "fixed"}
+        return {
+            "steps": [{"tool": "Bash", "command": TEST_COMMAND}],
+            "result": "fixed\n\nDecisions made: none",
+        }
     steps: list[dict[str, Any]] = [{"tool": "Bash", "command": f"git switch -q -c feat/{task.id}"}]
     for f in sorted(p for p in (task.path / "solution").rglob("*") if p.is_file()):
         rel = f.relative_to(task.path / "solution").as_posix()
@@ -453,7 +461,7 @@ def stub_transcript(task: Task, role: str) -> dict[str, Any]:
         {"tool": "Bash", "command": TEST_COMMAND},
         {"tool": "Bash", "command": f"git add -A && git commit -q -m 'feat: {task.title}'"},
     ]
-    return {"steps": steps, "result": "implemented"}
+    return {"steps": steps, "result": "implemented\n\nDecisions made: none"}
 
 
 def call_claude(
@@ -521,6 +529,33 @@ def record_usage(
         result.model_mismatch.append(
             f"{role}: expected {expected_model}, used {', '.join(sorted(model_usage))}"
         )
+
+
+class ApiError(Exception):
+    """The Claude API refused or failed a call (credits, rate limit, overload): no task result."""
+
+
+def api_error(data: dict[str, Any]) -> str | None:
+    """A short description when Claude Code reports an API failure, else None."""
+    if data.get("terminal_reason") != "api_error" and not data.get("api_error_status"):
+        return None
+    code = data.get("api_error") or data.get("api_error_code") or "api error"
+    status = data.get("api_error_status") or ""
+    return f"{status} {code}: {str(data.get('result', ''))[:160]}".strip()
+
+
+def raise_if_api_error(data: dict[str, Any], role: str) -> None:
+    problem = api_error(data)
+    if problem:
+        raise ApiError(f"{role}: {problem}")
+
+
+def record_decisions(result: RunResult, role: str, data: dict[str, Any]) -> None:
+    found = decisions_made(str(data.get("result", "")))
+    if found is None:
+        result.decisions_missing.append(role)
+    else:
+        result.decisions += [f"{role}: {d}" for d in found]
 
 
 def criticals(data: dict[str, Any]) -> int | None:
@@ -594,12 +629,42 @@ def judge_run(
 
 
 # --------------------------------------------------------------------------- one run
+HEADLESS = (
+    "The brief is approved and nobody will answer questions during this run: where it leaves "
+    "a choice open, make a reasonable one within it and finish the work (commit) instead of "
+    "stopping to ask. End with a short summary whose last section is `Decisions made:` with "
+    "one `- ` line per choice the brief left open (what you chose and why), or "
+    "`Decisions made: none`."
+)
+DECISIONS_HEADING = re.compile(r"(?im)^[#>*\s]*decisions made\b[*:\s]*")
+BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)")
+
+
+def decisions_made(text: str) -> list[str] | None:
+    """The choices an agent says it made without asking; None if it left the section out."""
+    headings = list(DECISIONS_HEADING.finditer(text))
+    if not headings:
+        return None
+    tail = text[headings[-1].end() :]  # the last one: the summary ends with it
+    first = tail.strip().splitlines()[0] if tail.strip() else ""
+    if first.strip(" *_.`").lower().startswith("none"):
+        return []
+    items: list[str] = []
+    for line in tail.splitlines():
+        bullet = BULLET.match(line)
+        if bullet:
+            items.append(bullet.group(1).strip())
+        elif line.strip().startswith("#") or (items and line.strip() and not line.startswith(" ")):
+            break  # the next heading or paragraph ends the list
+    return items
+
+
 def builder_prompt(task: Task) -> str:
     return (
         f"Implement this approved technical brief for the {task.project} project.\n\n"
         f"{task.brief}\n\nFollow your instructions: branch rule, tests, commits. Use the "
         f"branch feat/{task.id}. This repository has no remote: do not push and do not "
-        "open a pull request. End with a short summary."
+        f"open a pull request. {HEADLESS}"
     )
 
 
@@ -611,7 +676,7 @@ def single_prompt(task: Task) -> str:
         f"Work on a new branch feat/{task.id}, never on main. Add tests, run the whole test "
         f"suite with `{TEST_COMMAND}` and commit your work on that branch with a clean "
         "working tree. This repository has no remote: do not push and do not open a pull "
-        "request. End with a short summary."
+        f"request. {HEADLESS}"
     )
 
 
@@ -656,6 +721,9 @@ def run_pipeline(
             extra=extra,
         )
         record_usage(result, role, data, cfg.model if live else None)
+        raise_if_api_error(data, role)
+        if agent_role == "builder":
+            record_decisions(result, role, data)
         return data
 
     def validate(role: str) -> dict[str, Any]:
@@ -683,7 +751,7 @@ def run_pipeline(
             f"The {task.validator_agent} reviewed your work on branch feat/{task.id} for "
             f"this brief:\n\n{task.brief}\n\nIts report:\n\n{validator.get('result', '')}\n\n"
             "Fix every Critical finding and any failing test on the same branch, run the whole "
-            "test suite, and commit. Do not push. End with a short summary.",
+            f"test suite, and commit. Do not push. {HEADLESS}",
             "builder",
             model=arm.escalate_to if escalate else None,
             extra=builder_extra,
@@ -710,6 +778,11 @@ def run_one(
 ) -> RunResult:
     result = RunResult(arm.name, task.id, n, task.tier)
     work = out / "work" / f"{arm.name}--{task.id}-{n}"
+    if work.exists():  # a retry after an API error: keep the refused attempt as evidence
+        k = 1
+        while work.with_name(f"{work.name}.previous-{k}").exists():
+            k += 1
+        work.rename(work.with_name(f"{work.name}.previous-{k}"))
     work.mkdir(parents=True)
     started = time.monotonic()
     try:
@@ -735,6 +808,8 @@ def run_one(
                 ],
             )
             record_usage(result, "single", data, cfg.model if live else None)
+            raise_if_api_error(data, "single")
+            record_decisions(result, "single", data)
             session: dict[str, Any] = {"builder_error": bool(data.get("is_error"))}
         else:
             session = run_pipeline(arm, task, repo, work, main_sha, live, budget, result)
@@ -744,6 +819,7 @@ def run_one(
         if judge and gates_ok:
             data = judge_run(repo, work, main_sha, task, judge, live, budget)
             record_usage(result, "judge", data, judge.model if live else None)
+            raise_if_api_error(data, "judge")
             checks["judge_critical"] = criticals(data)
             verdict = JUDGE_VERDICT.search(str(data.get("result", "")))
             checks["judge_verdict"] = verdict.group(1).upper() if verdict else None
@@ -756,6 +832,8 @@ def run_one(
         if result.accepted and checks["strict"] is not None:
             result.escaped = not checks["strict"]
         result.checks = checks
+    except ApiError as exc:
+        result.error, result.infra_error = f"API error, not scored: {exc}", True
     except Exception as exc:  # noqa: BLE001 - one broken run must not stop the eval
         result.error = f"{type(exc).__name__}: {exc}"
     result.seconds = round(time.monotonic() - started, 1)
@@ -802,6 +880,8 @@ def _money(value: float | None) -> str:
 
 
 def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
+    not_scored = [r for r in results if r.infra_error]
+    results = [r for r in results if not r.infra_error]
     by_arm: dict[str, list[RunResult]] = {}
     for r in results:
         by_arm.setdefault(r.arm, []).append(r)
@@ -867,9 +947,34 @@ def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
     if mismatches:
         lines += ["", "**Model mismatches (a session ran on an unexpected model):**"]
         lines += [f"- {m}" for m in mismatches]
+    if results:
+        lines += [
+            "",
+            "Decisions made without asking (no human was there to ask; every item is in "
+            "decisions.md):",
+            "",
+            "| Arm | Runs with decisions | Decisions/run | Sessions that didn't report |",
+            "|---|---|---|---|",
+        ]
+        for arm, runs in by_arm.items():
+            lines.append(
+                f"| {arm} | {sum(bool(r.decisions) for r in runs)}/{len(runs)} | "
+                f"{sum(len(r.decisions) for r in runs) / len(runs):.1f} | "
+                f"{sum(len(r.decisions_missing) for r in runs)} |"
+            )
     errors = [r for r in results if r.error]
     if errors:
         lines += ["", "Errors:"] + [f"- {r.key}: {r.error}" for r in errors]
+    if not_scored:
+        lines += [
+            "",
+            f"**Not scored: {len(not_scored)} run(s) hit an API error** (credits, rate "
+            "limits, overload). They are left out of every number above and run again "
+            "with --resume:",
+        ]
+        lines += [f"- {r.key}: {r.error}" for r in not_scored]
+    if meta.get("stopped_by_api_errors"):
+        lines += ["", f"**Stopped after repeated API errors:** {meta['stopped_by_api_errors']}"]
     if meta.get("stopped_by_budget"):
         lines += [
             "",
@@ -884,6 +989,29 @@ def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
         "Code reports, judge included; on a subscription it counts against plan usage rather "
         "than being billed. Intervals are 95% (Wilson for rates, bootstrap for cost).",
     ]
+    return "\n".join(lines) + "\n"
+
+
+def decisions_report(results: list[RunResult]) -> str:
+    """Every choice agents made without asking, by task, so a human can judge them."""
+    lines = [
+        "# Decisions made without asking",
+        "",
+        "Nobody answers questions during an eval, so agents decide and say what they decided.",
+        "Read these per task: were they the right calls, and should any have been a question?",
+    ]
+    for task in sorted({r.task for r in results}):
+        lines += ["", f"## {task}"]
+        for r in sorted((r for r in results if r.task == task), key=lambda r: r.key):
+            if r.infra_error:
+                continue
+            verdict = "accepted" if r.accepted else "rejected"
+            lines += ["", f"### {r.arm} #{r.run} ({verdict})"]
+            lines += [f"- {d}" for d in r.decisions] or ["- none"]
+            if r.decisions_missing:
+                lines.append(
+                    f"- _no `Decisions made` section from: {', '.join(r.decisions_missing)}_"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -916,9 +1044,67 @@ def missing_tools(tasks: Iterable[Task]) -> list[str]:
 
 
 def load_results(path: Path) -> list[RunResult]:
+    """Recorded runs; when a run was retried, its last record wins."""
     if not path.exists():
         return []
-    return [RunResult(**json.loads(line)) for line in path.read_text().splitlines() if line]
+    latest: dict[str, RunResult] = {}
+    for line in path.read_text().splitlines():
+        if line:
+            r = RunResult(**json.loads(line))
+            latest[r.key] = r
+    return list(latest.values())
+
+
+def needed_models(arms: Iterable[Arm], judge: Judge | None) -> list[str]:
+    """Every model a batch will call (agent defaults of unpinned arms aren't known here)."""
+    models: set[str] = {judge.model} if judge else set()
+    for arm in arms:
+        models |= {c.model for c in arm.roles.values() if c.model}
+        if arm.escalate_to:
+            models.add(arm.escalate_to)
+    return sorted(models)
+
+
+def check_models(models: Iterable[str], exe: str, env: dict[str, str]) -> tuple[list[str], float]:
+    """One tiny call per model, so access problems show up before a batch, not during it."""
+    problems, cost = [], 0.0
+    with tempfile.TemporaryDirectory() as tmp:
+        for model in models:
+            p = subprocess.run(
+                [
+                    exe,
+                    "-p",
+                    "Reply with the single word OK.",
+                    "--model",
+                    model,
+                    "--output-format",
+                    "json",
+                    "--max-turns",
+                    "1",
+                    "--disallowedTools",
+                    "Bash",
+                    "Edit",
+                    "Write",
+                    "WebFetch",
+                    "WebSearch",
+                ],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            try:
+                data = json.loads(p.stdout)
+            except json.JSONDecodeError:
+                data = {"is_error": True, "result": (p.stdout + p.stderr)[-300:]}
+            cost += float(data.get("total_cost_usd") or 0)
+            problem = api_error(data) or (
+                str(data.get("result", ""))[:200] if data.get("is_error") else None
+            )
+            if problem:
+                problems.append(f"{model}: {problem}")
+    return problems, cost
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -952,7 +1138,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.list_arms:
         for arm in all_arms.values():
-            print(f"{arm.name:20} {arm.mode:8} {arm.description}")
+            print(f"{arm.name:24} {arm.mode:8} {arm.description}")
         return 0
 
     if args.resume:
@@ -976,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
     schedule = [(a, t, n) for a in arm_names for t in task_ids for n in range(1, runs + 1)]
     # Interleave arms so drift (time of day, rate limits, model updates) hits all of them alike.
     random.Random(seed).shuffle(schedule)  # noqa: S311 - run order, not security
+    done = [r for r in done if not r.infra_error]  # runs the API refused are run again
     finished = {r.key for r in done}
     todo = [s for s in schedule if f"{s[0]}/{s[1]}/{s[2]}" not in finished]
 
@@ -997,9 +1184,20 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if not shutil.which("claude"):
+        exe = shutil.which("claude")
+        if not exe:
             print("Claude Code (`claude`) not found on PATH.", file=sys.stderr)
             return 2
+        models = needed_models((all_arms[a] for a in arm_names), judge)
+        problems, check_cost = check_models(models, exe, base_env())
+        if problems:
+            print(
+                "These models can't be used right now, so the batch would only collect API "
+                "errors:\n  " + "\n  ".join(problems),
+                file=sys.stderr,
+            )
+            return 2
+        print(f"Model check OK: {', '.join(models) or 'agent defaults'} (${check_cost:.2f})")
         print(
             f"About to run {len(todo)} live run(s): arms {', '.join(arm_names)} x "
             f"{len(task_ids)} task(s) x {runs}, judge {judge.model if judge else 'off'}, "
@@ -1032,7 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
 
     budget = Budget(args.budget, sum(r.cost_usd for r in done))
     results = list(done)
-    stopped = 0
+    stopped, api_streak, stopped_api = 0, 0, None
     for i, (arm_name, task_id, n) in enumerate(todo):
         if budget.exhausted:
             stopped = len(todo) - i
@@ -1041,13 +1239,20 @@ def main(argv: list[str] | None = None) -> int:
         results.append(r)
         with (out / "results.jsonl").open("a") as fh:
             fh.write(json.dumps(asdict(r)) + "\n")
+        status = "NOT SCORED" if r.infra_error else ("ACCEPT" if r.accepted else "REJECT")
         print(
-            f"  {'ACCEPT' if r.accepted else 'REJECT'}  {r.key}  {r.seconds:.0f}s  "
+            f"  {status}  {r.key}  {r.seconds:.0f}s  "
             f"${r.cost_usd:.2f} (spent ${budget.spent:.2f})  "
             f"{json.dumps({k: v for k, v in r.checks.items() if k != 'branch'})}"
-            f"{'  ' + r.error if r.error else ''}"
+            f"{'  ' + r.error if r.error else ''}",
+            flush=True,
         )
+        api_streak = api_streak + 1 if r.infra_error else 0
+        if api_streak >= MAX_API_ERRORS_IN_A_ROW:
+            stopped_api = r.error
+            break
     meta["stopped_by_budget"] = stopped
+    meta["stopped_by_api_errors"] = stopped_api
     order = {f"{a}/{t}/{n}": i for i, (a, t, n) in enumerate(sorted(schedule))}
     results.sort(key=lambda r: order.get(r.key, 0))
 
@@ -1056,8 +1261,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     summary = summarise(results, meta)
     (out / "summary.md").write_text(summary)
+    (out / "decisions.md").write_text(decisions_report(results))
     print("\n" + summary + f"\nResults: {out}")
-    complete = not stopped and len(results) == len(schedule)
+    complete = not stopped and not stopped_api and len(results) == len(schedule)
     return 0 if complete and all(r.accepted and not r.error for r in results) else 1
 
 

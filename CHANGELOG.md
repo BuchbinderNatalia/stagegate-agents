@@ -14,12 +14,25 @@ All notable changes are listed here. The format follows
   per accepted change, 95% confidence intervals, cost by model and model-mismatch warnings.
 - Live evals need `--budget` and stop starting runs when it's reached; `--seed` interleaves runs
   in a recorded order; `--resume` continues an interrupted run.
+- Eval setups with Opus 5.5 as the top reference (`opus-high`, `opus-medium`) and escalation to
+  Opus (`stagegate-escalate-opus`).
 - `examples/taskboard`: a small, real web app (standard library only) with a JSON API, SQLite
   migrations, login with hashed passwords and session tokens, and its own test suite.
 - Six new eval tasks in tiers T2 (realistic features), T3 (Kubernetes manifests, a CI workflow
   graded with actionlint and zizmor) and T4 (a data-model change with backfill, session
   security). Tasks declare their tier, app, agents and the tools their graders need; `--tier`
   selects a tier and the report adds a per-tier table.
+
+### Fixed
+- Evals: an API error (no usage credits, rate limit, overload) no longer counts as a failed task.
+  The run is marked not scored, excluded from the report and retried by `--resume` (the refused
+  attempt is kept), and three in a row stop the batch. Live batches first check that every model
+  they need can be used.
+- Evals: every session is told the brief is approved and nobody will answer, so agents finish
+  instead of pausing for a human. Progress is printed as each run ends.
+- Evals record the decisions agents made without asking: each building session ends with a
+  `Decisions made:` section, the report counts them per setup and flags sessions that left it
+  out, and `decisions.md` lists every one by task for a human to judge.
 
 ### Changed
 - An eval run is now **accepted** only if the grading judge also reports 0 Critical findings

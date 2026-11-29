@@ -11,7 +11,9 @@
 #                    reports Critical findings or the visible suite fails
 # escalate_to        pipeline: after fix_loops, one more builder pass on this model
 #
-# Not every arm is cheap: the Fable arms cost several times the Sonnet ones.
+# Not every arm is cheap: the Fable arms cost several times the Sonnet ones. On a subscription,
+# some models (Fable at the time of writing) may be billed from usage credits instead of plan
+# usage; live runs check every model first and refuse to start if one can't be used.
 
 # The grading judge reviews every run that passed the hidden tests, in a neutral copy of the
 # repository with no stagegate files, so it can't tell which arm produced the change.
@@ -41,6 +43,18 @@ mode = "single"
 model = "claude-fable-5-2"
 effort = "low"
 
+[arms.opus-high]
+description = "A': one Opus 5.5 session at high effort (top reference included in a subscription)"
+mode = "single"
+model = "claude-opus-5-5"
+effort = "high"
+
+[arms.opus-medium]
+description = "B': one Opus 5.5 session at medium effort (its default)"
+mode = "single"
+model = "claude-opus-5-5"
+effort = "medium"
+
 [arms.stagegate-sonnet]
 description = "C: stagegate, every role on Sonnet 5.5"
 mode = "pipeline"
@@ -59,6 +73,12 @@ description = "E: stagegate on Sonnet 5.5; a builder still failing validation is
 mode = "pipeline"
 model = "claude-sonnet-5-5"
 escalate_to = "claude-fable-5-2"
+
+[arms.stagegate-escalate-opus]
+description = "E': stagegate on Sonnet 5.5; a builder still failing validation is re-run on Opus 5.5"
+mode = "pipeline"
+model = "claude-sonnet-5-5"
+escalate_to = "claude-opus-5-5"
 
 [arms.sonnet-single]
 description = "F: one plain Sonnet 5.5 session, no stagegate (what do the gates add?)"

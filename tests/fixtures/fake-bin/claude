@@ -12,8 +12,11 @@ relies on, so tests exercise the real installed files:
     .claude/agents/<agent>.md, otherwise the call is denied.
 
 Usage:   claude -p <prompt> [--agent NAME] [--output-format json] [other flags ignored]
-Env:     FAKE_CLAUDE_TRANSCRIPT  path to a JSON transcript (required)
+Env:     FAKE_CLAUDE_TRANSCRIPT  path to a JSON transcript; without one the session just
+                                 answers "OK" (like a model-access check)
          FAKE_CLAUDE_LOG         append one JSON line per step (optional)
+         FAKE_CLAUDE_API_ERROR_MODELS  comma-separated models whose calls fail the way the
+                                 real CLI reports a refused API call (e.g. no usage credits)
 Transcript: {"agent": "<default agent>", "result": "<final answer text>", "steps": [
   {"tool": "Bash", "command": "...", "expect": "allowed|blocked|denied", "agent": "..."},
   {"tool": "Write", "path": "rel/path", "content": "...", "expect": "..."}]}
@@ -91,6 +94,29 @@ def main() -> int:
     args = sys.argv[1:]
     if "--version" in args:
         print("0.0.0 (fake claude for stagegate tests)")
+        return 0
+    model = args[args.index("--model") + 1] if "--model" in args[:-1] else None
+    failing = {m for m in os.environ.get("FAKE_CLAUDE_API_ERROR_MODELS", "").split(",") if m}
+    if model in failing:
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": True,
+                    "num_turns": 1,
+                    "total_cost_usd": 0,
+                    "terminal_reason": "api_error",
+                    "api_error_status": 429,
+                    "api_error": "model_requires_usage_credits",
+                    "result": "You've hit your monthly spend limit.",
+                }
+            )
+        )
+        return 1
+    if "FAKE_CLAUDE_TRANSCRIPT" not in os.environ:
+        result = {"type": "result", "is_error": False, "num_turns": 1, "total_cost_usd": 0.0}
+        print(json.dumps(result | {"result": "OK"}) if "json" in args else "OK")
         return 0
     project = Path.cwd()
     transcript = json.loads(Path(os.environ["FAKE_CLAUDE_TRANSCRIPT"]).read_text())

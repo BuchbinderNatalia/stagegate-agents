@@ -351,6 +351,158 @@ def test_live_mode_needs_a_budget(tmp_path: Path) -> None:
     assert p.returncode == 2 and "--budget" in p.stderr
 
 
+def no_credits_for(*models: str) -> dict[str, str]:
+    return dict(os.environ, FAKE_CLAUDE_API_ERROR_MODELS=",".join(models))
+
+
+def test_api_errors_are_not_scored(tmp_path: Path) -> None:
+    p = run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "year-range",
+        "--arm",
+        "fable-high",
+        "--arm",
+        "stagegate-sonnet",
+        env=no_credits_for("claude-fable-5-2"),
+    )
+    assert p.returncode == 1
+    rs = {r["arm"]: r for r in results(tmp_path)["results"]}
+    fable = rs["fable-high"]
+    assert fable["infra_error"] and not fable["accepted"]
+    assert "model_requires_usage_credits" in fable["error"]
+    assert rs["stagegate-sonnet"]["accepted"] and not rs["stagegate-sonnet"]["infra_error"]
+    summary = (run_dir(tmp_path) / "summary.md").read_text()
+    assert "| fable-high |" not in summary and "| stagegate-sonnet | 1 |" in summary
+    assert "Not scored: 1 run(s) hit an API error" in summary
+    assert "NOT SCORED  fable-high/year-range/1" in p.stdout
+
+
+def test_a_refused_escalation_is_not_scored(tmp_path: Path) -> None:
+    env = no_credits_for("claude-fable-5-2") | {evalrun.STUB_CRITICAL_FIRST: "1"}
+    run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate", env=env)
+    r = results(tmp_path)["results"][0]
+    assert r["infra_error"] and r["escalated"] and "fix1" in r["error"]
+
+
+def test_repeated_api_errors_stop_the_batch(tmp_path: Path) -> None:
+    p = run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "year-range",
+        "--arm",
+        "fable-high",
+        "--runs",
+        "5",
+        env=no_credits_for("claude-fable-5-2"),
+    )
+    assert p.returncode == 1
+    data = results(tmp_path)
+    assert len(data["results"]) == 3 and all(r["infra_error"] for r in data["results"])
+    assert "model_requires_usage_credits" in data["meta"]["stopped_by_api_errors"]
+    assert "Stopped after repeated API errors" in (run_dir(tmp_path) / "summary.md").read_text()
+
+
+def test_resume_reruns_what_the_api_refused(tmp_path: Path) -> None:
+    run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "remove-book",
+        "--arm",
+        "fable-high",
+        env=no_credits_for("claude-fable-5-2"),
+    )
+    out = run_dir(tmp_path)
+    p = run_eval(tmp_path, "--resume", str(out))
+    assert p.returncode == 0, p.stdout + p.stderr
+    rs = results(tmp_path)["results"]
+    assert len(rs) == 1 and rs[0]["accepted"] and not rs[0]["infra_error"]
+    assert len((out / "results.jsonl").read_text().splitlines()) == 2  # both records kept
+    assert len(evalrun.load_results(out / "results.jsonl")) == 1  # the latest one wins
+    assert (out / "work" / "fable-high--remove-book-1.previous-1" / "single.out.json").exists()
+
+
+def test_model_check() -> None:
+    env = no_credits_for("claude-fable-5-2")
+    problems, cost = evalrun.check_models(
+        ["claude-sonnet-5-5", "claude-fable-5-2"], str(evalrun.FAKE_CLAUDE), env
+    )
+    assert cost == 0.0 and len(problems) == 1
+    assert problems[0].startswith("claude-fable-5-2: 429 model_requires_usage_credits")
+
+
+def test_needed_models() -> None:
+    arms, judge = evalrun.load_arms(ROOT / "evals" / "arms.toml")
+    picked = [arms[a] for a in ("stagegate", "stagegate-escalate-opus", "sonnet-single")]
+    assert evalrun.needed_models(picked, judge) == ["claude-opus-5-5", "claude-sonnet-5-5"]
+    assert evalrun.needed_models([arms["stagegate"]], None) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Done.\n\nDecisions made:\n- Tag, not digest\n- One file\n",
+            ["Tag, not digest", "One file"],
+        ),
+        (
+            "**Decisions made:**\n1. Escape LIKE\n2. Default 50\n\nThanks",
+            ["Escape LIKE", "Default 50"],
+        ),
+        ("### Decisions made\n- a choice\n\n## Notes\n- not one", ["a choice"]),
+        ("All good.\n\nDecisions made: none.", []),
+        ("**Decisions made:** _None_", []),
+        ("I avoided the decisions made by others.\nDecisions made:\n- real", ["real"]),
+        ("Implemented it and committed.", None),
+    ],
+)
+def test_decisions_made(text: str, expected: list[str] | None) -> None:
+    assert evalrun.decisions_made(text) == expected
+
+
+def test_decisions_are_recorded_and_reported(tmp_path: Path) -> None:
+    p = run_eval(
+        tmp_path,
+        "--stub",
+        "--task",
+        "year-range",
+        "--arm",
+        "stagegate-sonnet",
+        "--arm",
+        "sonnet-single",
+    )
+    assert p.returncode == 0, p.stdout + p.stderr
+    for r in results(tmp_path)["results"]:
+        assert r["decisions"] == [] and r["decisions_missing"] == []
+    out = run_dir(tmp_path)
+    assert "Decisions made without asking" in (out / "summary.md").read_text()
+    report = (out / "decisions.md").read_text()
+    assert "## year-range" in report and "### sonnet-single #1 (accepted)" in report
+
+
+def test_decisions_report_flags_silence() -> None:
+    r = evalrun.RunResult("cheap", "t", 1, decisions=["builder: tag, not digest"])
+    quiet = evalrun.RunResult("other", "t", 1, decisions_missing=["single"])
+    report = evalrun.decisions_report([r, quiet])
+    assert "- builder: tag, not digest" in report
+    assert "no `Decisions made` section from: single" in report
+    summary = evalrun.summarise(
+        [r, quiet], {"mode": "stub", "date": "d", "claude_version": "x", "seed": 1}
+    )
+    assert "| cheap | 1/1 | 1.0 | 0 |" in summary and "| other | 0/1 | 0.0 | 1 |" in summary
+
+
+def test_every_session_is_told_nobody_will_answer() -> None:
+    task = evalrun.load_tasks(ROOT / "evals" / "tasks", "csv-export")[0]
+    for prompt in (evalrun.builder_prompt(task), evalrun.single_prompt(task)):
+        assert evalrun.HEADLESS in prompt
+    assert "instead of stopping to ask" in evalrun.HEADLESS
+    assert "Decisions made:" in evalrun.HEADLESS
+
+
 def test_live_mode_refuses_tasks_it_cannot_grade(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     shutil.copytree(ROOT / "evals" / "tasks" / "csv-export", tasks / "csv-export")
