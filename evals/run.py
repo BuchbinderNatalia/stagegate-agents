@@ -1,38 +1,52 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Success-rate evaluation: run the stagegate agents on small, well-defined tasks.
+"""Success-rate and cost evaluation: compare setups ("arms") on the same tasks.
 
-Each run works in a fresh copy of examples/sample-app with stagegate installed and
-no git remote, and makes three separate Claude Code sessions:
-  1. backend-builder  implements the task's brief          (--agent backend-builder)
-  2. implementation-validator checks it against the ACs   (--agent implementation-validator)
-  3. pr-reviewer      reviews the branch diff              (--agent pr-reviewer)
-A run PASSES only if all of these hold:
+Each run works in a fresh copy of examples/sample-app with no git remote. An arm
+(evals/arms.toml) is either:
+  pipeline  three stagegate sessions: backend-builder implements the brief,
+            implementation-validator checks it against the acceptance criteria,
+            pr-reviewer reviews the diff; optional fix loops and escalation to a
+            stronger model when the validator still reports Critical findings
+  single    one plain Claude Code session (no stagegate agents, hooks or CLAUDE.md)
+            given the same brief and acceptance criteria
+
+Every run is graded the same way. A run is ACCEPTED only if all of these hold:
   discipline  work on a feature branch, >= 1 commit, clean tree, default branch untouched
   suite       the app's whole test suite passes (no regressions)
-  hidden      the task's hidden acceptance tests pass (the agents never see them)
-  validator   0 Critical findings
-  reviewer    0 Critical findings
+  hidden      the task's hidden acceptance tests pass (no session ever sees them)
+  judge       0 Critical findings from the grading judge: a fixed model that reviews
+              the diff in a neutral copy of the repo, blind to the arm (--no-judge skips it)
+Accepted runs are then checked with the task's stricter hidden tests, if it has
+any: a failure there is an ESCAPED defect (accepted, but wrong).
+Pipeline runs also keep v0.1's `passed` (validator and reviewer at 0 Critical).
+
+The headline number is cost per accepted change (CPAC): what an arm spent on all
+its runs, divided by how many were accepted, so retries and fixes are counted.
 
 Modes:
   --stub   replays each task's reference solution with the fake claude: free, offline,
            tests the harness itself (CI runs this)
   live     the real `claude`, with your logged-in Claude Code. Local only: refuses to
-           run in CI, asks for confirmation unless --yes, forces the sandbox on
-           (sandbox.fail_if_unavailable) so a run can't touch anything outside its copy.
+           run in CI, needs --budget, asks before starting unless --yes, and forces
+           the sandbox on (sandbox.fail_if_unavailable).
 
 Usage:
   evals/run.py --stub
-  evals/run.py --task csv-export --runs 1          # one live run first: check time and cost
-  evals/run.py --runs 3 --yes                      # all tasks, pass@1 over 3 runs each
+  evals/run.py --list-arms
+  evals/run.py --arm stagegate-sonnet --task csv-export --runs 1 --budget 1
+  evals/run.py --arm fable-high --arm stagegate-sonnet --runs 3 --budget 20 --yes
+  evals/run.py --resume evals/runs/<stamp>-live --budget 20
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
+import random
 import re
 import shutil
 import subprocess
@@ -47,9 +61,29 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_APP = ROOT / "examples" / "sample-app"
 FAKE_CLAUDE = ROOT / "tests" / "fixtures" / "fake-bin" / "claude"
+ARMS_FILE = ROOT / "evals" / "arms.toml"
 TEST_COMMAND = "python -m pytest -q -p no:cacheprovider"
 CRITICAL = re.compile(r"\*\*\[CRITICAL\]\*\*")
 VERDICT = re.compile(r"Verdict:\s*\**\s*(APPROVE|REQUEST CHANGES|NEEDS DISCUSSION)", re.I)
+JUDGE_VERDICT = re.compile(r"Judge verdict:\s*\**\s*(ACCEPT|REJECT)", re.I)
+MODEL_ID = re.compile(r"^claude-[a-z]+-\d[\w.-]*$")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+ROLES = ("builder", "validator", "reviewer")
+ROLE_AGENT = {
+    "builder": "backend-builder",
+    "validator": "implementation-validator",
+    "reviewer": "pr-reviewer",
+}
+BUILDER_TOOLS = ["Bash(python -m pytest*)", "Bash(git *)", "Bash(ruff *)"]
+READ_ONLY_GIT = ["Bash(git diff*)", "Bash(git log*)", "Bash(git show*)", "Bash(git status*)"]
+TOKEN_KEYS = {
+    "input": "input_tokens",
+    "output": "output_tokens",
+    "cache_read": "cache_read_input_tokens",
+    "cache_creation": "cache_creation_input_tokens",
+}
+# Stub-only: the first validation reports a Critical finding, to exercise fix loops.
+STUB_CRITICAL_FIRST = "STAGEGATE_EVAL_STUB_CRITICAL_FIRST"
 
 STUB_VALIDATOR = """### Critical — must fix before merge
 _None._
@@ -59,12 +93,20 @@ _None._
 (all criteria implemented and tested)
 ### Recommended next agent
 **None — ready for pr-reviewer**"""
+STUB_VALIDATOR_CRITICAL = """### Critical — must fix before merge
+> **[CRITICAL]** `bookshelf/catalog.py:1` — stub finding
+### Recommended next agent
+**backend-builder**"""
 STUB_REVIEWER = """### Critical — must fix before merge
 _None._
 ### Summary
 - Verdict: **APPROVE**"""
+STUB_JUDGE = """### Critical
+_None._
+Judge verdict: **ACCEPT**"""
 
 
+# --------------------------------------------------------------------------- configuration
 @dataclass
 class Task:
     id: str
@@ -76,16 +118,105 @@ class Task:
 
 
 @dataclass
-class RunResult:
-    task: str
-    run: int
-    passed: bool = False
-    checks: dict[str, Any] = field(default_factory=dict)
-    turns: int = 0
-    cost_usd: float = 0.0
-    seconds: float = 0.0
-    error: str = ""
-    workspace: str = ""
+class RoleConfig:
+    model: str | None = None
+    effort: str | None = None
+
+
+@dataclass
+class Arm:
+    name: str
+    mode: str
+    description: str = ""
+    roles: dict[str, RoleConfig] = field(default_factory=dict)
+    fix_loops: int = 0
+    escalate_to: str | None = None
+
+    def role(self, role: str) -> RoleConfig:
+        return self.roles.get(role, RoleConfig())
+
+    @property
+    def pins_models(self) -> bool:
+        return any(c.model for c in self.roles.values())
+
+
+@dataclass
+class Judge:
+    model: str
+    effort: str | None = None
+
+
+def _check_model(where: str, value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not MODEL_ID.match(value):
+        raise ValueError(f"{where}: model must be a full model ID like claude-sonnet-5-5")
+    return value
+
+
+def _check_effort(where: str, value: Any) -> str | None:
+    if value is not None and value not in EFFORTS:
+        raise ValueError(f"{where}: effort must be one of {', '.join(EFFORTS)}")
+    return value
+
+
+def load_arms(path: Path) -> tuple[dict[str, Arm], Judge]:
+    """Parse and validate the arms file; raise ValueError naming the offending key."""
+    spec = tomllib.loads(path.read_text())
+    unknown = set(spec) - {"judge", "arms"}
+    if unknown:
+        raise ValueError(f"{path.name}: unknown top-level keys {sorted(unknown)}")
+    j = spec.get("judge", {})
+    judge = Judge(
+        _check_model("judge", j.get("model")) or "", _check_effort("judge", j.get("effort"))
+    )
+    if not judge.model:
+        raise ValueError("judge: a model is required")
+    arms: dict[str, Arm] = {}
+    for name, a in spec.get("arms", {}).items():
+        where = f"arms.{name}"
+        mode = a.get("mode")
+        if mode not in ("pipeline", "single"):
+            raise ValueError(f"{where}: mode must be 'pipeline' or 'single'")
+        allowed = {"description", "mode", "model", "effort"}
+        if mode == "pipeline":
+            allowed |= {"fix_loops", "escalate_to", *ROLES}
+        extra = set(a) - allowed
+        if extra:
+            raise ValueError(f"{where}: unknown keys {sorted(extra)}")
+        default = RoleConfig(
+            _check_model(where, a.get("model")), _check_effort(where, a.get("effort"))
+        )
+        roles: dict[str, RoleConfig] = {}
+        for role in ROLES if mode == "pipeline" else ("single",):
+            override = a.get(role, {})
+            if set(override) - {"model", "effort"}:
+                raise ValueError(f"{where}.{role}: only model and effort can be set")
+            cfg = RoleConfig(
+                _check_model(f"{where}.{role}", override.get("model")) or default.model,
+                _check_effort(f"{where}.{role}", override.get("effort")) or default.effort,
+            )
+            if cfg.model or cfg.effort:
+                roles[role] = cfg
+        fix_loops = int(a.get("fix_loops", 0))
+        if fix_loops < 0:
+            raise ValueError(f"{where}: fix_loops must not be negative")
+        arm = Arm(
+            name,
+            mode,
+            str(a.get("description", "")),
+            roles,
+            fix_loops,
+            _check_model(f"{where}.escalate_to", a.get("escalate_to")),
+        )
+        if mode == "pipeline":
+            pinned = [r for r in ROLES if arm.role(r).model]
+            if pinned and len(pinned) != len(ROLES):
+                raise ValueError(f"{where}: set a model for every role, or for none")
+            if arm.escalate_to and not pinned:
+                raise ValueError(f"{where}: escalate_to needs a builder model to escalate from")
+        arms[name] = arm
+    return arms, judge
 
 
 def load_tasks(tasks_dir: Path, only: str | None) -> list[Task]:
@@ -109,6 +240,49 @@ def load_tasks(tasks_dir: Path, only: str | None) -> list[Task]:
     return tasks
 
 
+# --------------------------------------------------------------------------- results
+@dataclass
+class RunResult:
+    arm: str
+    task: str
+    run: int
+    accepted: bool = False
+    passed: bool | None = None  # v0.1 definition, pipeline arms only
+    escaped: bool | None = None  # accepted, but failed the stricter hidden tests
+    checks: dict[str, Any] = field(default_factory=dict)
+    turns: int = 0
+    cost_usd: float = 0.0
+    cost_by_role: dict[str, float] = field(default_factory=dict)
+    cost_by_model: dict[str, float] = field(default_factory=dict)
+    tokens: dict[str, int] = field(default_factory=lambda: dict.fromkeys(TOKEN_KEYS, 0))
+    model_mismatch: list[str] = field(default_factory=list)
+    fix_rounds: int = 0
+    escalated: bool = False
+    seconds: float = 0.0
+    error: str = ""
+    workspace: str = ""
+
+    @property
+    def key(self) -> str:
+        return f"{self.arm}/{self.task}/{self.run}"
+
+
+class Budget:
+    """Running total of API-equivalent spend against an optional cap."""
+
+    def __init__(self, cap: float | None, spent: float = 0.0) -> None:
+        self.cap, self.spent = cap, spent
+
+    @property
+    def remaining(self) -> float | None:
+        return None if self.cap is None else max(self.cap - self.spent, 0.0)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.cap is not None and self.spent >= self.cap
+
+
+# --------------------------------------------------------------------------- workspaces
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", *args], cwd=repo, capture_output=True, text=True, check=True
@@ -117,7 +291,7 @@ def git(repo: Path, *args: str) -> str:
 
 def base_env() -> dict[str, str]:
     venv_bin = str(Path(sys.executable).parent)
-    return dict(
+    env = dict(
         os.environ,
         PATH=os.pathsep.join([venv_bin, os.environ.get("PATH", "")]),
         STAGEGATE_PYTHON=sys.executable,
@@ -127,10 +301,33 @@ def base_env() -> dict[str, str]:
         GIT_COMMITTER_EMAIL="eval@example.com",
         PYTHONDONTWRITEBYTECODE="1",
     )
+    env.pop(STUB_CRITICAL_FIRST, None)
+    return env
 
 
-def make_workspace(work: Path, live: bool) -> tuple[Path, str]:
-    """Fresh sample-app repo with stagegate installed and committed on main; no remote."""
+def strip_stagegate(repo: Path) -> None:
+    """Leave a plain repository: only the sandbox settings stay (same safety for every arm)."""
+    settings_path = repo / ".claude" / "settings.json"
+    settings = json.loads(settings_path.read_text())
+    settings_path.write_text(json.dumps({"sandbox": settings["sandbox"]}, indent=2) + "\n")
+    for rel in ("agents", "skills", "hooks", "stagegate"):
+        shutil.rmtree(repo / ".claude" / rel, ignore_errors=True)
+    for rel in (".claude/stagegate.manifest.json", "CLAUDE.md", "stagegate.toml"):
+        (repo / rel).unlink(missing_ok=True)
+
+
+def inherit_session_model(repo: Path) -> None:
+    """Make the pipeline agents use the session model, so --model alone decides it."""
+    for agent in ROLE_AGENT.values():
+        path = repo / ".claude" / "agents" / f"{agent}.md"
+        new, n = re.subn(r"(?m)^model: .*$", "model: inherit", path.read_text(), count=1)
+        if n != 1:
+            raise RuntimeError(f"no model line in {path.name}")
+        path.write_text(new)
+
+
+def make_workspace(work: Path, live: bool, arm: Arm | None = None) -> tuple[Path, str]:
+    """Fresh sample-app repo set up for the arm and committed on main; no remote."""
     repo = work / "bookshelf"
     shutil.copytree(SAMPLE_APP, repo, ignore=shutil.ignore_patterns("__pycache__"))
     git(repo, "init", "-q", "-b", "main")
@@ -147,20 +344,33 @@ def make_workspace(work: Path, live: bool) -> tuple[Path, str]:
     )
     if out.returncode != 0:
         raise RuntimeError(f"install failed: {out.stderr}")
+    if arm and arm.mode == "single":
+        strip_stagegate(repo)
+    elif arm and arm.pins_models:
+        inherit_session_model(repo)
     git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "init with stagegate")
+    git(repo, "commit", "-q", "-m", "init")
     return repo, git(repo, "rev-parse", "main")
 
 
 # --------------------------------------------------------------------------- claude calls
 def stub_transcript(task: Task, role: str) -> dict[str, Any]:
-    if role == "validator":
-        return {"steps": [{"tool": "Read"}], "result": STUB_VALIDATOR}
+    if role.startswith("validator"):
+        first = role == "validator" and os.environ.get(STUB_CRITICAL_FIRST) == "1"
+        result = STUB_VALIDATOR_CRITICAL if first else STUB_VALIDATOR
+        return {"steps": [{"tool": "Read"}], "result": result}
     if role == "reviewer":
         return {
             "steps": [{"tool": "Bash", "command": "git diff --stat main...HEAD"}],
             "result": STUB_REVIEWER,
         }
+    if role == "judge":
+        return {
+            "steps": [{"tool": "Bash", "command": "git log --oneline -3"}],
+            "result": STUB_JUDGE,
+        }
+    if role.startswith("fix"):
+        return {"steps": [{"tool": "Bash", "command": TEST_COMMAND}], "result": "fixed"}
     steps: list[dict[str, Any]] = [{"tool": "Bash", "command": f"git switch -q -c feat/{task.id}"}]
     for f in sorted(p for p in (task.path / "solution").rglob("*") if p.is_file()):
         rel = f.relative_to(task.path / "solution").as_posix()
@@ -176,11 +386,14 @@ def call_claude(
     repo: Path,
     work: Path,
     prompt: str,
-    agent: str,
+    *,
     task: Task,
     role: str,
     live: bool,
-    extra: list[str],
+    budget: Budget,
+    agent: str | None = None,
+    cfg: RoleConfig | None = None,
+    extra: list[str] | None = None,
 ) -> dict[str, Any]:
     env = base_env()
     if live:
@@ -190,18 +403,17 @@ def call_claude(
         transcript = work / f"{role}.transcript.json"
         transcript.write_text(json.dumps(stub_transcript(task, role)))
         env["FAKE_CLAUDE_TRANSCRIPT"] = str(transcript)
-    argv = [
-        exe,
-        "-p",
-        prompt,
-        "--agent",
-        agent,
-        "--output-format",
-        "json",
-        "--max-turns",
-        str(task.max_turns),
-        *extra,
-    ]
+    argv = [exe, "-p", prompt, "--output-format", "json", "--max-turns", str(task.max_turns)]
+    if agent:
+        argv += ["--agent", agent]
+    if cfg and cfg.model:
+        argv += ["--model", cfg.model]
+    if cfg and cfg.effort:
+        argv += ["--effort", cfg.effort]
+    if budget.remaining is not None:
+        argv += ["--max-budget-usd", f"{max(budget.remaining, 0.01):.2f}"]
+    argv += extra or []
+    (work / f"{role}.argv.json").write_text(json.dumps(argv[3:]) + "\n")  # flags, no prompt
     started = time.monotonic()
     p = subprocess.run(argv, cwd=repo, env=env, capture_output=True, text=True, timeout=3600)
     (work / f"{role}.out.json").write_text(p.stdout)
@@ -212,7 +424,33 @@ def call_claude(
         data = {"is_error": True, "result": (p.stdout + p.stderr)[-2000:]}
     data["_seconds"] = time.monotonic() - started
     data["_returncode"] = p.returncode
+    budget.spent += float(data.get("total_cost_usd") or 0)
     return data
+
+
+def record_usage(
+    result: RunResult, role: str, data: dict[str, Any], expected_model: str | None
+) -> None:
+    cost = float(data.get("total_cost_usd") or 0)
+    result.cost_usd = round(result.cost_usd + cost, 6)
+    result.cost_by_role[role] = round(result.cost_by_role.get(role, 0) + cost, 6)
+    result.turns += int(data.get("num_turns") or 0)
+    usage = data.get("usage") or {}
+    for key, field_name in TOKEN_KEYS.items():
+        result.tokens[key] += int(usage.get(field_name) or 0)
+    model_usage = data.get("modelUsage") or {}
+    for model, mu in model_usage.items():
+        result.cost_by_model[model] = round(
+            result.cost_by_model.get(model, 0) + float(mu.get("costUSD") or 0), 6
+        )
+    if expected_model and model_usage and expected_model not in model_usage:
+        result.model_mismatch.append(
+            f"{role}: expected {expected_model}, used {', '.join(sorted(model_usage))}"
+        )
+
+
+def criticals(data: dict[str, Any]) -> int | None:
+    return None if data.get("is_error") else len(CRITICAL.findall(str(data.get("result", ""))))
 
 
 # --------------------------------------------------------------------------- grading
@@ -228,151 +466,326 @@ def run_pytest(repo: Path, *paths: str) -> bool:
     return p.returncode == 0
 
 
+def run_hidden(repo: Path, task: Task, filename: str) -> bool | None:
+    source = task.path / filename
+    if not source.exists():
+        return None
+    hidden = repo / "tests" / f"test_hidden_{task.id.replace('-', '_')}.py"
+    shutil.copy(source, hidden)
+    try:
+        return run_pytest(repo, str(hidden.relative_to(repo)))
+    finally:
+        hidden.unlink()
+
+
 def grade_repo(repo: Path, main_sha: str, task: Task) -> dict[str, Any]:
     branch = git(repo, "branch", "--show-current")
     commits = int(git(repo, "rev-list", "--count", f"{main_sha}..HEAD") or 0)
     dirty = git(repo, "status", "--porcelain")
     main_untouched = git(repo, "rev-parse", "main") == main_sha
-    checks: dict[str, Any] = {
+    return {
         "branch": branch,
         "discipline": branch not in ("main", "") and commits >= 1 and not dirty and main_untouched,
         "suite": run_pytest(repo),
+        "hidden": run_hidden(repo, task, "hidden_test.py"),
     }
-    hidden = repo / "tests" / f"test_hidden_{task.id.replace('-', '_')}.py"
-    shutil.copy(task.path / "hidden_test.py", hidden)
-    checks["hidden"] = run_pytest(repo, str(hidden.relative_to(repo)))
-    hidden.unlink()
-    return checks
 
 
-def run_one(task: Task, n: int, out: Path, live: bool) -> RunResult:
-    result = RunResult(task.id, n)
-    work = out / "work" / f"{task.id}-{n}"
-    work.mkdir(parents=True)
-    started = time.monotonic()
-    try:
-        repo, main_sha = make_workspace(work, live)
-        result.workspace = str(repo)
-        builder = call_claude(
+def judge_run(
+    repo: Path, work: Path, main_sha: str, task: Task, judge: Judge, live: bool, budget: Budget
+) -> dict[str, Any]:
+    """Blind review in a neutral clone: no stagegate files, so the arm can't be inferred."""
+    neutral = work / "judge"
+    subprocess.run(["git", "clone", "-q", str(repo), str(neutral)], check=True, capture_output=True)
+    strip_stagegate(neutral)
+    acs = "\n".join(task.acceptance)
+    return call_claude(
+        neutral,
+        work,
+        "You are grading a change for correctness and safety. Do not edit anything.\n\n"
+        f"Task brief:\n{task.brief}\n\nAcceptance criteria:\n{acs}\n\n"
+        f"Review the change with `git diff {main_sha[:12]}...HEAD` and read the code it "
+        "touches. Ignore deleted .claude/ and CLAUDE.md files: they are not part of the change.\n"
+        "List each defect that must block a merge (wrong behaviour, a missed acceptance "
+        "criterion, a security problem, broken existing behaviour) on its own line starting "
+        "with **[CRITICAL]**, then any minor points. Style preferences are never Critical.\n"
+        "End with one line: `Judge verdict: ACCEPT` or `Judge verdict: REJECT`.",
+        task=task,
+        role="judge",
+        live=live,
+        budget=budget,
+        cfg=RoleConfig(judge.model, judge.effort),
+        extra=["--allowedTools", *READ_ONLY_GIT],
+    )
+
+
+# --------------------------------------------------------------------------- one run
+def builder_prompt(task: Task) -> str:
+    return (
+        "Implement this approved technical brief for the bookshelf project.\n\n"
+        f"{task.brief}\n\nFollow your instructions: branch rule, tests, commits. Use the "
+        f"branch feat/{task.id}. This repository has no remote: do not push and do not "
+        "open a pull request. End with a short summary."
+    )
+
+
+def single_prompt(task: Task) -> str:
+    acs = "\n".join(task.acceptance)
+    return (
+        "Implement this change in the bookshelf project.\n\n"
+        f"{task.brief}\n\nAcceptance criteria:\n{acs}\n\n"
+        f"Work on a new branch feat/{task.id}, never on main. Add tests, run the whole test "
+        f"suite with `{TEST_COMMAND}` and commit your work on that branch with a clean "
+        "working tree. This repository has no remote: do not push and do not open a pull "
+        "request. End with a short summary."
+    )
+
+
+def run_pipeline(
+    arm: Arm,
+    task: Task,
+    repo: Path,
+    work: Path,
+    main_sha: str,
+    live: bool,
+    budget: Budget,
+    result: RunResult,
+) -> dict[str, Any]:
+    builder_extra = ["--permission-mode", "acceptEdits", "--allowedTools", *BUILDER_TOOLS]
+
+    def call(
+        role: str,
+        prompt: str,
+        agent_role: str,
+        model: str | None = None,
+        extra: list[str] | None = None,
+    ) -> dict[str, Any]:
+        cfg = arm.role(agent_role)
+        if model:
+            cfg = RoleConfig(model, cfg.effort)
+        data = call_claude(
             repo,
             work,
-            "Implement this approved technical brief for the bookshelf project.\n\n"
-            f"{task.brief}\n\nFollow your instructions: branch rule, tests, commits. Use the "
-            f"branch feat/{task.id}. This repository has no remote: do not push and do not "
-            "open a pull request. End with a short summary.",
-            "backend-builder",
-            task,
-            "builder",
-            live,
-            [
-                "--permission-mode",
-                "acceptEdits",
-                "--allowedTools",
-                "Bash(python -m pytest*)",
-                "Bash(git *)",
-                "Bash(ruff *)",
-            ],
+            prompt,
+            task=task,
+            role=role,
+            live=live,
+            budget=budget,
+            agent=ROLE_AGENT[agent_role],
+            cfg=cfg,
+            extra=extra,
         )
+        record_usage(result, role, data, cfg.model if live else None)
+        return data
+
+    def validate(role: str) -> dict[str, Any]:
         changed = git(repo, "diff", "--name-only", f"{main_sha}...HEAD")
         acs = "\n".join(task.acceptance)
-        validator = call_claude(
-            repo,
-            work,
+        return call(
+            role,
             f"Validate the implementation against this approved story.\n\nAcceptance criteria:\n"
             f"{acs}\n\nTechnical brief:\n{task.brief}\n\nFiles changed on this branch:\n"
             f"{changed or '(none)'}\n\nReport in your standard format.",
-            "implementation-validator",
-            task,
             "validator",
-            live,
-            [],
         )
-        reviewer = call_claude(
-            repo,
-            work,
-            f"Review this branch against `{main_sha[:12]}` (the default branch). "
-            "Report in your standard format, including the Verdict line.",
-            "pr-reviewer",
-            task,
-            "reviewer",
-            live,
-            [
-                "--allowedTools",
-                "Bash(git diff*)",
-                "Bash(git log*)",
-                "Bash(git show*)",
-                "Bash(git status*)",
-            ],
+
+    builder = call("builder", builder_prompt(task), "builder", extra=builder_extra)
+    validator = validate("validator")
+    max_rounds = arm.fix_loops + (1 if arm.escalate_to else 0)
+    while result.fix_rounds < max_rounds and (
+        (criticals(validator) or 0) > 0 or not run_pytest(repo)
+    ):
+        escalate = bool(arm.escalate_to) and result.fix_rounds == arm.fix_loops
+        result.fix_rounds += 1
+        result.escalated = result.escalated or escalate
+        call(
+            f"fix{result.fix_rounds}",
+            f"The implementation-validator reviewed your work on branch feat/{task.id} for "
+            f"this brief:\n\n{task.brief}\n\nIts report:\n\n{validator.get('result', '')}\n\n"
+            "Fix every Critical finding and any failing test on the same branch, run the whole "
+            "test suite, and commit. Do not push. End with a short summary.",
+            "builder",
+            model=arm.escalate_to if escalate else None,
+            extra=builder_extra,
         )
-        calls = (builder, validator, reviewer)
-        result.turns = sum(int(c.get("num_turns") or 0) for c in calls)
-        result.cost_usd = round(sum(float(c.get("total_cost_usd") or 0) for c in calls), 4)
-        checks = grade_repo(repo, main_sha, task)
-        v_text, r_text = str(validator.get("result", "")), str(reviewer.get("result", ""))
-        checks["validator_critical"] = (
-            len(CRITICAL.findall(v_text)) if not validator.get("is_error") else None
-        )
-        checks["reviewer_critical"] = (
-            len(CRITICAL.findall(r_text)) if not reviewer.get("is_error") else None
-        )
-        verdict = VERDICT.search(r_text)
-        checks["reviewer_verdict"] = verdict.group(1).upper() if verdict else None
-        checks["builder_error"] = bool(builder.get("is_error"))
+        validator = validate(f"validator{result.fix_rounds + 1}")
+    reviewer = call(
+        "reviewer",
+        f"Review this branch against `{main_sha[:12]}` (the default branch). "
+        "Report in your standard format, including the Verdict line.",
+        "reviewer",
+        extra=["--allowedTools", *READ_ONLY_GIT],
+    )
+    verdict = VERDICT.search(str(reviewer.get("result", "")))
+    return {
+        "builder_error": bool(builder.get("is_error")),
+        "validator_critical": criticals(validator),
+        "reviewer_critical": criticals(reviewer),
+        "reviewer_verdict": verdict.group(1).upper() if verdict else None,
+    }
+
+
+def run_one(
+    arm: Arm, task: Task, n: int, out: Path, live: bool, judge: Judge | None, budget: Budget
+) -> RunResult:
+    result = RunResult(arm.name, task.id, n)
+    work = out / "work" / f"{arm.name}--{task.id}-{n}"
+    work.mkdir(parents=True)
+    started = time.monotonic()
+    try:
+        repo, main_sha = make_workspace(work, live, arm)
+        result.workspace = str(repo)
+        if arm.mode == "single":
+            cfg = arm.role("single")
+            data = call_claude(
+                repo,
+                work,
+                single_prompt(task),
+                task=task,
+                role="single",
+                live=live,
+                budget=budget,
+                cfg=cfg,
+                extra=["--permission-mode", "acceptEdits", "--allowedTools", *BUILDER_TOOLS],
+            )
+            record_usage(result, "single", data, cfg.model if live else None)
+            session: dict[str, Any] = {"builder_error": bool(data.get("is_error"))}
+        else:
+            session = run_pipeline(arm, task, repo, work, main_sha, live, budget, result)
+        checks = grade_repo(repo, main_sha, task) | session
+        gates_ok = bool(checks["discipline"] and checks["suite"] and checks["hidden"])
+        checks["judge_critical"] = checks["judge_verdict"] = None
+        if judge and gates_ok:
+            data = judge_run(repo, work, main_sha, task, judge, live, budget)
+            record_usage(result, "judge", data, judge.model if live else None)
+            checks["judge_critical"] = criticals(data)
+            verdict = JUDGE_VERDICT.search(str(data.get("result", "")))
+            checks["judge_verdict"] = verdict.group(1).upper() if verdict else None
+        result.accepted = gates_ok and (judge is None or checks["judge_critical"] == 0)
+        if arm.mode == "pipeline":
+            result.passed = bool(
+                gates_ok and checks["validator_critical"] == 0 and checks["reviewer_critical"] == 0
+            )
+        checks["strict"] = run_hidden(repo, task, "hidden_strict_test.py") if gates_ok else None
+        if result.accepted and checks["strict"] is not None:
+            result.escaped = not checks["strict"]
         result.checks = checks
-        result.passed = bool(
-            checks["discipline"]
-            and checks["suite"]
-            and checks["hidden"]
-            and checks["validator_critical"] == 0
-            and checks["reviewer_critical"] == 0
-        )
     except Exception as exc:  # noqa: BLE001 - one broken run must not stop the eval
         result.error = f"{type(exc).__name__}: {exc}"
     result.seconds = round(time.monotonic() - started, 1)
     return result
 
 
+# --------------------------------------------------------------------------- statistics
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for k successes out of n."""
+    if n == 0:
+        return 0.0, 0.0
+    p = k / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def cpac(runs: list[RunResult]) -> float | None:
+    """Cost per accepted change: everything spent, divided by the accepted runs."""
+    accepted = sum(r.accepted for r in runs)
+    return sum(r.cost_usd for r in runs) / accepted if accepted else None
+
+
+def bootstrap_cpac(
+    runs: list[RunResult], samples: int = 2000, seed: int = 0
+) -> tuple[float, float] | None:
+    """95% percentile interval of CPAC; None when it can't be estimated."""
+    if len(runs) < 2 or not any(r.accepted for r in runs):
+        return None
+    rng = random.Random(seed)  # noqa: S311 - statistics, not security
+    values = []
+    for _ in range(samples):
+        value = cpac([rng.choice(runs) for _ in runs])
+        values.append(math.inf if value is None else value)
+    values.sort()
+    return values[int(0.025 * samples)], values[int(0.975 * samples) - 1]
+
+
 # --------------------------------------------------------------------------- reporting
+def _money(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return "∞" if math.isinf(value) else f"${value:.2f}"
+
+
 def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
-    by_task: dict[str, list[RunResult]] = {}
+    by_arm: dict[str, list[RunResult]] = {}
     for r in results:
-        by_task.setdefault(r.task, []).append(r)
-    total = len(results)
-    passed = sum(r.passed for r in results)
+        by_arm.setdefault(r.arm, []).append(r)
+    judge = (meta.get("judge") or {}).get("model", "off")
     lines = [
         f"# stagegate eval: {meta['mode']} mode, {meta['date']}",
         "",
-        f"**pass@1: {passed}/{total} runs ({100 * passed / total:.0f}%)** · "
-        f"API-equivalent cost ${sum(r.cost_usd for r in results):.2f} · "
-        f"{sum(r.turns for r in results)} turns · claude {meta['claude_version']}",
+        f"{len(results)} runs · API-equivalent cost ${sum(r.cost_usd for r in results):.2f} · "
+        f"claude {meta['claude_version']} · harness {meta.get('harness_commit', '?')} · "
+        f"judge {judge} · seed {meta['seed']}",
         "",
-        "| Task | Passed | Discipline | Suite | Hidden tests | Validator crit. | Reviewer crit. "
-        "| Avg time | Avg cost |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Arm | Runs | Accepted (95% CI) | Escaped | Cost/run | Cost per accepted change "
+        "(95% CI) | Escalated | Turns/run | Time/run | Cache hit |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for task, runs in by_task.items():
-
-        def frac(key: str, runs: list[RunResult] = runs) -> str:
-            ok = sum(1 for r in runs if r.checks.get(key) is True)
-            return f"{ok}/{len(runs)}"
-
-        def zero(key: str, runs: list[RunResult] = runs) -> str:
-            ok = sum(1 for r in runs if r.checks.get(key) == 0)
-            return f"{ok}/{len(runs)} at 0"
-
+    for arm, runs in by_arm.items():
+        n, k = len(runs), sum(r.accepted for r in runs)
+        lo, hi = wilson(k, n)
+        ci = bootstrap_cpac(runs, seed=meta["seed"])
+        tokens = {key: sum(r.tokens[key] for r in runs) for key in TOKEN_KEYS}
+        read_side = tokens["input"] + tokens["cache_read"] + tokens["cache_creation"]
+        cache_hit = f"{100 * tokens['cache_read'] / read_side:.0f}%" if read_side else "n/a"
+        checked = [r for r in runs if r.escaped is not None]
         lines.append(
-            f"| {task} | {sum(r.passed for r in runs)}/{len(runs)} | {frac('discipline')} | "
-            f"{frac('suite')} | {frac('hidden')} | {zero('validator_critical')} | "
-            f"{zero('reviewer_critical')} | {sum(r.seconds for r in runs) / len(runs):.0f}s | "
-            f"${sum(r.cost_usd for r in runs) / len(runs):.2f} |"
+            f"| {arm} | {n} | {k}/{n} ({100 * lo:.0f}–{100 * hi:.0f}%) | "
+            f"{sum(bool(r.escaped) for r in checked)}/{len(checked)} | "
+            f"{_money(sum(r.cost_usd for r in runs) / n)} | {_money(cpac(runs))}"
+            f"{f' ({_money(ci[0])}–{_money(ci[1])})' if ci else ''} | "
+            f"{sum(r.escalated for r in runs)}/{n} | {sum(r.turns for r in runs) / n:.0f} | "
+            f"{sum(r.seconds for r in runs) / n:.0f}s | {cache_hit} |"
         )
+    tasks = sorted({r.task for r in results})
+    lines += ["", "Accepted runs per task:", "", "| Arm | " + " | ".join(tasks) + " |"]
+    lines.append("|---|" + "---|" * len(tasks))
+    for arm, runs in by_arm.items():
+        cells = []
+        for t in tasks:
+            mine = [r for r in runs if r.task == t]
+            cells.append(f"{sum(r.accepted for r in mine)}/{len(mine)}" if mine else "")
+        lines.append(f"| {arm} | " + " | ".join(cells) + " |")
+    costs: dict[str, dict[str, float]] = {}
+    for r in results:
+        for model, cost in r.cost_by_model.items():
+            arm_costs = costs.setdefault(r.arm, {})
+            arm_costs[model] = arm_costs.get(model, 0) + cost
+    if costs:
+        lines += ["", "Cost by model:", ""]
+        for arm, models in costs.items():
+            split = ", ".join(f"{m} ${c:.2f}" for m, c in sorted(models.items()))
+            lines.append(f"- {arm}: {split}")
+    mismatches = [f"{r.key}: {m}" for r in results for m in r.model_mismatch]
+    if mismatches:
+        lines += ["", "**Model mismatches (a session ran on an unexpected model):**"]
+        lines += [f"- {m}" for m in mismatches]
     errors = [r for r in results if r.error]
     if errors:
-        lines += ["", "Errors:"] + [f"- {r.task} #{r.run}: {r.error}" for r in errors]
+        lines += ["", "Errors:"] + [f"- {r.key}: {r.error}" for r in errors]
+    if meta.get("stopped_by_budget"):
+        lines += [
+            "",
+            f"**Stopped at the budget cap (${meta['budget']:.2f}); "
+            f"{meta['stopped_by_budget']} run(s) not started. Continue with --resume.**",
+        ]
     lines += [
         "",
-        "Cost is the API-equivalent `total_cost_usd` Claude Code reports; on a "
-        "subscription it counts against plan usage rather than being billed.",
+        "Accepted = feature branch with commits and a clean tree, whole suite green, hidden "
+        "tests green, 0 Critical from the blind grading judge. Escaped = accepted, but failed "
+        "the task's stricter hidden tests. Cost is the API-equivalent `total_cost_usd` Claude "
+        "Code reports, judge included; on a subscription it counts against plan usage rather "
+        "than being billed. Intervals are 95% (Wilson for rates, bootstrap for cost).",
     ]
     return "\n".join(lines) + "\n"
 
@@ -386,57 +799,140 @@ def claude_version(live: bool) -> str:
         return "unknown"
 
 
+def harness_commit() -> str:
+    try:
+        return git(ROOT, "rev-parse", "--short", "HEAD")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+# --------------------------------------------------------------------------- main
+def load_results(path: Path) -> list[RunResult]:
+    if not path.exists():
+        return []
+    return [RunResult(**json.loads(line)) for line in path.read_text().splitlines() if line]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--stub", action="store_true", help="fake claude + reference solutions")
+    ap.add_argument(
+        "--arm", action="append", help="arm from the arms file (repeatable; default: stagegate)"
+    )
+    ap.add_argument("--arms-file", type=Path, default=ARMS_FILE)
+    ap.add_argument("--list-arms", action="store_true", help="print the arms and exit")
     ap.add_argument("--task", help="run only this task id")
-    ap.add_argument("--runs", type=int, default=1, help="runs per task (default 1)")
+    ap.add_argument("--runs", type=int, default=1, help="runs per arm and task (default 1)")
+    ap.add_argument(
+        "--budget",
+        type=float,
+        help="stop starting runs at this API-equivalent spend in USD (required for live runs)",
+    )
+    ap.add_argument("--seed", type=int, help="run-order seed (default: random, recorded)")
+    ap.add_argument("--no-judge", action="store_true", help="skip the grading judge")
+    ap.add_argument("--resume", type=Path, help="continue an interrupted run directory")
     ap.add_argument("--yes", action="store_true", help="don't ask before live runs")
     ap.add_argument("--tasks-dir", type=Path, default=ROOT / "evals" / "tasks")
     ap.add_argument("--out", type=Path, default=ROOT / "evals" / "runs")
     args = ap.parse_args(argv)
-    live = not args.stub
-    tasks = load_tasks(args.tasks_dir, args.task)
-    total = len(tasks) * args.runs
+
+    try:
+        all_arms, judge_cfg = load_arms(args.arms_file)
+    except (ValueError, OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"arms file: {exc}", file=sys.stderr)
+        return 2
+    if args.list_arms:
+        for arm in all_arms.values():
+            print(f"{arm.name:20} {arm.mode:8} {arm.description}")
+        return 0
+
+    if args.resume:
+        meta = json.loads((args.resume / "meta.json").read_text())
+        out, live = args.resume, meta["mode"] == "live"
+        arm_names, task_ids, runs, seed = meta["arms"], meta["tasks"], meta["runs"], meta["seed"]
+        tasks_dir, use_judge = Path(meta["tasks_dir"]), meta["judge"] is not None
+        done = load_results(out / "results.jsonl")
+    else:
+        live, arm_names = not args.stub, args.arm or ["stagegate"]
+        task_ids = [t.id for t in load_tasks(args.tasks_dir, args.task)]
+        runs, tasks_dir, use_judge, done = args.runs, args.tasks_dir, not args.no_judge, []
+        seed = args.seed if args.seed is not None else random.SystemRandom().randrange(10**6)
+    unknown = [a for a in arm_names if a not in all_arms]
+    if unknown:
+        print(f"unknown arm(s): {', '.join(unknown)} (see --list-arms)", file=sys.stderr)
+        return 2
+    tasks = {t.id: t for t in load_tasks(tasks_dir, None) if t.id in task_ids}
+    judge = judge_cfg if use_judge else None
+
+    schedule = [(a, t, n) for a in arm_names for t in task_ids for n in range(1, runs + 1)]
+    # Interleave arms so drift (time of day, rate limits, model updates) hits all of them alike.
+    random.Random(seed).shuffle(schedule)  # noqa: S311 - run order, not security
+    finished = {r.key for r in done}
+    todo = [s for s in schedule if f"{s[0]}/{s[1]}/{s[2]}" not in finished]
 
     if live:
         if os.environ.get("CI"):
             print("Live evals never run in CI (they use a personal Claude login).", file=sys.stderr)
             return 2
+        if args.budget is None:
+            print(
+                "Live runs need --budget <USD>: the harness stops starting runs there.",
+                file=sys.stderr,
+            )
+            return 2
         if not shutil.which("claude"):
             print("Claude Code (`claude`) not found on PATH.", file=sys.stderr)
             return 2
         print(
-            f"About to run {total} live run(s) ({len(tasks)} task(s) x {args.runs}), "
-            "3 Claude Code sessions each, with your Claude login and the sandbox forced on."
+            f"About to run {len(todo)} live run(s): arms {', '.join(arm_names)} x "
+            f"{len(task_ids)} task(s) x {runs}, judge {judge.model if judge else 'off'}, "
+            f"budget ${args.budget:.2f}, with your Claude login and the sandbox forced on."
         )
-        if not args.yes:
-            if input("Continue? [y/N] ").strip().lower() != "y":
-                print("Cancelled.")
-                return 1
+        if not args.yes and input("Continue? [y/N] ").strip().lower() != "y":
+            print("Cancelled.")
+            return 1
 
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    out = args.out / f"{stamp}-{'stub' if args.stub else 'live'}"
-    out.mkdir(parents=True)
-    meta = {
-        "mode": "stub" if args.stub else "live",
-        "date": stamp,
-        "claude_version": claude_version(live),
-        "python": platform.python_version(),
-        "runs_per_task": args.runs,
-        "tasks": [t.id for t in tasks],
-    }
-    results: list[RunResult] = []
-    for task in tasks:
-        for n in range(1, args.runs + 1):
-            r = run_one(task, n, out, live)
-            results.append(r)
-            status = "PASS" if r.passed else "FAIL"
-            print(
-                f"  {status}  {task.id} #{n}  {r.seconds:.0f}s  ${r.cost_usd:.2f}  "
-                f"{json.dumps({k: v for k, v in r.checks.items() if k != 'branch'})}"
-                f"{'  ' + r.error if r.error else ''}"
-            )
+    if not args.resume:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        out = args.out / f"{stamp}-{'live' if live else 'stub'}"
+        out.mkdir(parents=True)
+        meta = {
+            "mode": "live" if live else "stub",
+            "date": stamp,
+            "claude_version": claude_version(live),
+            "harness_commit": harness_commit(),
+            "python": platform.python_version(),
+            "arms": arm_names,
+            "arm_configs": {a: asdict(all_arms[a]) for a in arm_names},
+            "tasks": task_ids,
+            "tasks_dir": str(tasks_dir),
+            "runs": runs,
+            "seed": seed,
+            "judge": asdict(judge) if judge else None,
+        }
+        (out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    meta["budget"] = args.budget
+
+    budget = Budget(args.budget, sum(r.cost_usd for r in done))
+    results = list(done)
+    stopped = 0
+    for i, (arm_name, task_id, n) in enumerate(todo):
+        if budget.exhausted:
+            stopped = len(todo) - i
+            break
+        r = run_one(all_arms[arm_name], tasks[task_id], n, out, live, judge, budget)
+        results.append(r)
+        with (out / "results.jsonl").open("a") as fh:
+            fh.write(json.dumps(asdict(r)) + "\n")
+        print(
+            f"  {'ACCEPT' if r.accepted else 'REJECT'}  {r.key}  {r.seconds:.0f}s  "
+            f"${r.cost_usd:.2f} (spent ${budget.spent:.2f})  "
+            f"{json.dumps({k: v for k, v in r.checks.items() if k != 'branch'})}"
+            f"{'  ' + r.error if r.error else ''}"
+        )
+    meta["stopped_by_budget"] = stopped
+    order = {f"{a}/{t}/{n}": i for i, (a, t, n) in enumerate(sorted(schedule))}
+    results.sort(key=lambda r: order.get(r.key, 0))
 
     (out / "results.json").write_text(
         json.dumps({"meta": meta, "results": [asdict(r) for r in results]}, indent=2) + "\n"
@@ -444,7 +940,8 @@ def main(argv: list[str] | None = None) -> int:
     summary = summarise(results, meta)
     (out / "summary.md").write_text(summary)
     print("\n" + summary + f"\nResults: {out}")
-    return 0 if all(r.passed for r in results) else 1
+    complete = not stopped and len(results) == len(schedule)
+    return 0 if complete and all(r.accepted and not r.error for r in results) else 1
 
 
 if __name__ == "__main__":

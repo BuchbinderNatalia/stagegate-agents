@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+# Eval "arms": the setups compared on the same tasks and graded the same way.
+# See docs/EVAL_RESULTS.md. Run one with: evals/run.py --arm <name> [--arm <name> ...]
+#
+# mode = "pipeline"  three stagegate sessions: builder -> validator -> reviewer
+# mode = "single"    one plain Claude Code session: no stagegate agents, skills, hooks or
+#                    CLAUDE.md; same brief and acceptance criteria, same sandbox
+# model / effort     for every role; a role table ([arms.x.reviewer]) overrides them.
+#                    Full model IDs only (no aliases), so a run can't silently change model.
+# fix_loops          pipeline: extra builder passes on the same model while the validator
+#                    reports Critical findings or the visible suite fails
+# escalate_to        pipeline: after fix_loops, one more builder pass on this model
+#
+# Not every arm is cheap: the Fable arms cost several times the Sonnet ones.
+
+# The grading judge reviews every run that passed the hidden tests, in a neutral copy of the
+# repository with no stagegate files, so it can't tell which arm produced the change.
+[judge]
+model = "claude-opus-5-5"
+effort = "high"
+
+[arms.stagegate]
+description = "stagegate as installed (agent models from stagegate.toml); the v0.1 eval setup"
+mode = "pipeline"
+
+[arms.fable-high]
+description = "A: one Fable 5.2 session at high effort (quality reference)"
+mode = "single"
+model = "claude-fable-5-2"
+effort = "high"
+
+[arms.fable-medium]
+description = "B: one Fable 5.2 session at medium effort"
+mode = "single"
+model = "claude-fable-5-2"
+effort = "medium"
+
+[arms.fable-low]
+description = "B: one Fable 5.2 session at low effort"
+mode = "single"
+model = "claude-fable-5-2"
+effort = "low"
+
+[arms.stagegate-sonnet]
+description = "C: stagegate, every role on Sonnet 5.5"
+mode = "pipeline"
+model = "claude-sonnet-5-5"
+
+[arms.stagegate-hybrid]
+description = "D: stagegate on Sonnet 5.5, reviewer on Opus 5.5"
+mode = "pipeline"
+model = "claude-sonnet-5-5"
+
+[arms.stagegate-hybrid.reviewer]
+model = "claude-opus-5-5"
+
+[arms.stagegate-escalate]
+description = "E: stagegate on Sonnet 5.5; a builder still failing validation is re-run on Fable 5.2"
+mode = "pipeline"
+model = "claude-sonnet-5-5"
+escalate_to = "claude-fable-5-2"
+
+[arms.sonnet-single]
+description = "F: one plain Sonnet 5.5 session, no stagegate (what do the gates add?)"
+mode = "single"
+model = "claude-sonnet-5-5"
+
+[arms.stagegate-fable]
+description = "G (optional): stagegate, every role on Fable 5.2"
+mode = "pipeline"
+model = "claude-fable-5-2"
