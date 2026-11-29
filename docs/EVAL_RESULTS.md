@@ -65,6 +65,31 @@ grades correctly, not how good the agents are, and it runs in CI. All five tasks
 tests also confirm the harness fails what it should: a broken solution, work committed on `main`,
 and the untouched app against every task's hidden tests.
 
+## Task tiers
+
+To find where cheaper setups stop being enough, tasks come in four tiers. Each has a brief,
+acceptance criteria, a reference solution, hidden tests and stricter hidden tests. Each test set is
+checked both ways: it passes on the reference solution (with the app's whole suite still green)
+and fails on the untouched app.
+
+| Tier | What | App | Tasks |
+|---|---|---|---|
+| T1 routine | a small, well-specified change | `examples/sample-app` (bookshelf) | csv-export, isbn-validation, remove-book, search-pagination, year-range |
+| T2 realistic | feature work on a real small app | `examples/taskboard` | task-filters (filters, pagination, LIKE escaping), due-dates (schema migration, date validation, clock-based filter) |
+| T3 deployment | make that app shippable | `examples/taskboard` | k8s-manifests (Deployment, Service, PDB, hardened pod), ci-workflow (pinned, least-privilege, passes actionlint and zizmor) |
+| T4 hard | changes cheaper models are expected to get wrong | `examples/taskboard` | status-workflow (data-model change with table rebuild, backfill and a backwards-compatible API), session-security (expiry, logout, revoking sessions on password change) |
+
+`examples/taskboard` is a small but real web app using only the Python standard library: a JSON
+API, SQLite with versioned migrations, registration and login (scrypt hashes, hashed session
+tokens), per-user privacy, a health check and a web page, with its own test suite. T3 tasks run
+stagegate's infra agents (`k8s-manifest-writer`, `cicd-pipeline-builder`, then `infra-validator`).
+A task can name the tools its graders need (`requires`). Live runs refuse to start without them,
+and the harness test skips that task's checks where they're missing.
+
+Known gap this surfaced: no stagegate agent owns Dockerfiles. The backend builder never touches
+infra files, and the infra agents cover Kubernetes, Terraform, CI, GitOps and monitoring. So there
+is no Dockerfile task yet.
+
 ## Comparing setups ("arms")
 
 The results above measure one setup. To find out where cheaper models are enough, the harness
@@ -105,4 +130,5 @@ python evals/run.py --list-arms
 python evals/run.py --task csv-export --runs 1 --budget 1   # one live run (your login, local only)
 python evals/run.py --runs 3 --budget 10 --yes              # all tasks, 3 runs each
 python evals/run.py --arm fable-high --arm stagegate-sonnet --runs 3 --budget 20
+python evals/run.py --tier T4 --arm stagegate-escalate --runs 3 --budget 10
 ```

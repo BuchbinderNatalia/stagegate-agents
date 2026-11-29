@@ -53,13 +53,16 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLE_APP = ROOT / "examples" / "sample-app"
+EXAMPLES = ROOT / "examples"
+SAMPLE_APP = EXAMPLES / "sample-app"
+TIERS = ("T1", "T2", "T3", "T4")
 FAKE_CLAUDE = ROOT / "tests" / "fixtures" / "fake-bin" / "claude"
 ARMS_FILE = ROOT / "evals" / "arms.toml"
 TEST_COMMAND = "python -m pytest -q -p no:cacheprovider"
@@ -115,6 +118,27 @@ class Task:
     acceptance: list[str]
     max_turns: int
     path: Path
+    tier: str = "T1"  # T1 routine, T2 realistic app work, T3 deployment, T4 hard
+    app: str = "sample-app"  # directory under examples/
+    requires: list[str] = field(default_factory=list)  # tools the graders need
+    tools: list[str] = field(default_factory=list)  # extra Bash tools the builder may run
+    builder_agent: str = "backend-builder"
+    validator_agent: str = "implementation-validator"
+    infra: bool = False  # install the infra pack (T3 agents)
+
+    @property
+    def agents(self) -> dict[str, str]:
+        return {
+            "builder": self.builder_agent,
+            "validator": self.validator_agent,
+            "reviewer": ROLE_AGENT["reviewer"],
+        }
+
+    @property
+    def project(self) -> str:
+        """The app's project name, from its pyproject.toml."""
+        spec = tomllib.loads((EXAMPLES / self.app / "pyproject.toml").read_text())
+        return str(spec["project"]["name"])
 
 
 @dataclass
@@ -219,22 +243,52 @@ def load_arms(path: Path) -> tuple[dict[str, Arm], Judge]:
     return arms, judge
 
 
-def load_tasks(tasks_dir: Path, only: str | None) -> list[Task]:
+TASK_KEYS = {
+    "title",
+    "brief",
+    "acceptance",
+    "max_turns",
+    "tier",
+    "app",
+    "requires",
+    "tools",
+    "builder_agent",
+    "validator_agent",
+    "infra",
+}
+
+
+def load_tasks(tasks_dir: Path, only: str | None, tier: str | None = None) -> list[Task]:
     tasks = []
     for d in sorted(p for p in tasks_dir.iterdir() if (p / "task.toml").exists()):
         if only and d.name != only:
             continue
         spec = tomllib.loads((d / "task.toml").read_text())
-        tasks.append(
-            Task(
-                d.name,
-                spec["title"],
-                spec["brief"].strip(),
-                spec["acceptance"],
-                int(spec.get("max_turns", 40)),
-                d,
-            )
+        unknown = set(spec) - TASK_KEYS
+        if unknown:
+            raise SystemExit(f"{d.name}/task.toml: unknown keys {sorted(unknown)}")
+        task = Task(
+            d.name,
+            spec["title"],
+            spec["brief"].strip(),
+            spec["acceptance"],
+            int(spec.get("max_turns", 40)),
+            d,
+            spec.get("tier", "T1"),
+            spec.get("app", "sample-app"),
+            list(spec.get("requires", [])),
+            list(spec.get("tools", [])),
+            spec.get("builder_agent", "backend-builder"),
+            spec.get("validator_agent", "implementation-validator"),
+            bool(spec.get("infra", False)),
         )
+        if task.tier not in TIERS:
+            raise SystemExit(f"{d.name}/task.toml: tier must be one of {', '.join(TIERS)}")
+        if not (EXAMPLES / task.app / "pyproject.toml").exists():
+            raise SystemExit(f"{d.name}/task.toml: no app examples/{task.app}")
+        if tier and task.tier != tier:
+            continue
+        tasks.append(task)
     if not tasks:
         raise SystemExit(f"no task found{f' named {only!r}' if only else ''} in {tasks_dir}")
     return tasks
@@ -246,6 +300,7 @@ class RunResult:
     arm: str
     task: str
     run: int
+    tier: str = "T1"
     accepted: bool = False
     passed: bool | None = None  # v0.1 definition, pipeline arms only
     escaped: bool | None = None  # accepted, but failed the stricter hidden tests
@@ -316,9 +371,9 @@ def strip_stagegate(repo: Path) -> None:
         (repo / rel).unlink(missing_ok=True)
 
 
-def inherit_session_model(repo: Path) -> None:
+def inherit_session_model(repo: Path, agents: dict[str, str]) -> None:
     """Make the pipeline agents use the session model, so --model alone decides it."""
-    for agent in ROLE_AGENT.values():
+    for agent in agents.values():
         path = repo / ".claude" / "agents" / f"{agent}.md"
         new, n = re.subn(r"(?m)^model: .*$", "model: inherit", path.read_text(), count=1)
         if n != 1:
@@ -326,19 +381,38 @@ def inherit_session_model(repo: Path) -> None:
         path.write_text(new)
 
 
-def make_workspace(work: Path, live: bool, arm: Arm | None = None) -> tuple[Path, str]:
-    """Fresh sample-app repo set up for the arm and committed on main; no remote."""
-    repo = work / "bookshelf"
-    shutil.copytree(SAMPLE_APP, repo, ignore=shutil.ignore_patterns("__pycache__"))
+INFRA_CONFIG = """
+[infra]
+enabled = true
+cluster = "demo"
+registry = "registry.example.com/{project}"
+k8s_dir = "k8s"
+gitops = "none"
+secrets = "none"
+"""
+
+
+def make_workspace(
+    work: Path, live: bool, arm: Arm | None = None, task: Task | None = None
+) -> tuple[Path, str]:
+    """Fresh copy of the task's app, set up for the arm and committed on main; no remote."""
+    app = task.app if task else SAMPLE_APP.name
+    project = task.project if task else "bookshelf"
+    repo = work / project
+    shutil.copytree(EXAMPLES / app, repo, ignore=shutil.ignore_patterns("__pycache__"))
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "stagegate-eval")
     git(repo, "config", "user.email", "eval@example.com")
     config = f'[stack]\ntest_command = "{TEST_COMMAND}"\n'
     if live:
         config += "\n[sandbox]\nfail_if_unavailable = true\n"
+    infra = bool(task and task.infra)
+    if infra:
+        config += INFRA_CONFIG.format(project=project)
     (repo / "stagegate.toml").write_text(config)
     out = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "install.py"), str(repo)],
+        [sys.executable, str(ROOT / "scripts" / "install.py"), str(repo)]
+        + (["--with-infra"] if infra else []),
         capture_output=True,
         text=True,
     )
@@ -347,7 +421,7 @@ def make_workspace(work: Path, live: bool, arm: Arm | None = None) -> tuple[Path
     if arm and arm.mode == "single":
         strip_stagegate(repo)
     elif arm and arm.pins_models:
-        inherit_session_model(repo)
+        inherit_session_model(repo, task.agents if task else ROLE_AGENT)
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "init")
     return repo, git(repo, "rev-parse", "main")
@@ -522,7 +596,7 @@ def judge_run(
 # --------------------------------------------------------------------------- one run
 def builder_prompt(task: Task) -> str:
     return (
-        "Implement this approved technical brief for the bookshelf project.\n\n"
+        f"Implement this approved technical brief for the {task.project} project.\n\n"
         f"{task.brief}\n\nFollow your instructions: branch rule, tests, commits. Use the "
         f"branch feat/{task.id}. This repository has no remote: do not push and do not "
         "open a pull request. End with a short summary."
@@ -532,7 +606,7 @@ def builder_prompt(task: Task) -> str:
 def single_prompt(task: Task) -> str:
     acs = "\n".join(task.acceptance)
     return (
-        "Implement this change in the bookshelf project.\n\n"
+        f"Implement this change in the {task.project} project.\n\n"
         f"{task.brief}\n\nAcceptance criteria:\n{acs}\n\n"
         f"Work on a new branch feat/{task.id}, never on main. Add tests, run the whole test "
         f"suite with `{TEST_COMMAND}` and commit your work on that branch with a clean "
@@ -551,7 +625,13 @@ def run_pipeline(
     budget: Budget,
     result: RunResult,
 ) -> dict[str, Any]:
-    builder_extra = ["--permission-mode", "acceptEdits", "--allowedTools", *BUILDER_TOOLS]
+    builder_extra = [
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        *BUILDER_TOOLS,
+        *task.tools,
+    ]
 
     def call(
         role: str,
@@ -571,7 +651,7 @@ def run_pipeline(
             role=role,
             live=live,
             budget=budget,
-            agent=ROLE_AGENT[agent_role],
+            agent=task.agents[agent_role],
             cfg=cfg,
             extra=extra,
         )
@@ -600,7 +680,7 @@ def run_pipeline(
         result.escalated = result.escalated or escalate
         call(
             f"fix{result.fix_rounds}",
-            f"The implementation-validator reviewed your work on branch feat/{task.id} for "
+            f"The {task.validator_agent} reviewed your work on branch feat/{task.id} for "
             f"this brief:\n\n{task.brief}\n\nIts report:\n\n{validator.get('result', '')}\n\n"
             "Fix every Critical finding and any failing test on the same branch, run the whole "
             "test suite, and commit. Do not push. End with a short summary.",
@@ -628,12 +708,12 @@ def run_pipeline(
 def run_one(
     arm: Arm, task: Task, n: int, out: Path, live: bool, judge: Judge | None, budget: Budget
 ) -> RunResult:
-    result = RunResult(arm.name, task.id, n)
+    result = RunResult(arm.name, task.id, n, task.tier)
     work = out / "work" / f"{arm.name}--{task.id}-{n}"
     work.mkdir(parents=True)
     started = time.monotonic()
     try:
-        repo, main_sha = make_workspace(work, live, arm)
+        repo, main_sha = make_workspace(work, live, arm, task)
         result.workspace = str(repo)
         if arm.mode == "single":
             cfg = arm.role("single")
@@ -646,7 +726,13 @@ def run_one(
                 live=live,
                 budget=budget,
                 cfg=cfg,
-                extra=["--permission-mode", "acceptEdits", "--allowedTools", *BUILDER_TOOLS],
+                extra=[
+                    "--permission-mode",
+                    "acceptEdits",
+                    "--allowedTools",
+                    *BUILDER_TOOLS,
+                    *task.tools,
+                ],
             )
             record_usage(result, "single", data, cfg.model if live else None)
             session: dict[str, Any] = {"builder_error": bool(data.get("is_error"))}
@@ -747,6 +833,17 @@ def summarise(results: list[RunResult], meta: dict[str, Any]) -> str:
             f"{sum(r.escalated for r in runs)}/{n} | {sum(r.turns for r in runs) / n:.0f} | "
             f"{sum(r.seconds for r in runs) / n:.0f}s | {cache_hit} |"
         )
+    tiers = sorted({r.tier for r in results})
+    if len(tiers) > 1:
+        lines += ["", "Per tier (accepted runs · cost per accepted change):", ""]
+        lines += ["| Arm | " + " | ".join(tiers) + " |", "|---|" + "---|" * len(tiers)]
+        for arm, runs in by_arm.items():
+            cells = []
+            for tier in tiers:
+                mine = [r for r in runs if r.tier == tier]
+                accepted = sum(r.accepted for r in mine)
+                cells.append(f"{accepted}/{len(mine)} · {_money(cpac(mine))}" if mine else "")
+            lines.append(f"| {arm} | " + " | ".join(cells) + " |")
     tasks = sorted({r.task for r in results})
     lines += ["", "Accepted runs per task:", "", "| Arm | " + " | ".join(tasks) + " |"]
     lines.append("|---|" + "---|" * len(tasks))
@@ -807,6 +904,17 @@ def harness_commit() -> str:
 
 
 # --------------------------------------------------------------------------- main
+def missing_tools(tasks: Iterable[Task]) -> list[str]:
+    """Grading tools a task needs that aren't on PATH (the harness venv counts)."""
+    path = base_env()["PATH"]
+    return [
+        f"{t.id} needs {tool}"
+        for t in tasks
+        for tool in t.requires
+        if not shutil.which(tool, path=path)
+    ]
+
+
 def load_results(path: Path) -> list[RunResult]:
     if not path.exists():
         return []
@@ -822,6 +930,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arms-file", type=Path, default=ARMS_FILE)
     ap.add_argument("--list-arms", action="store_true", help="print the arms and exit")
     ap.add_argument("--task", help="run only this task id")
+    ap.add_argument("--tier", choices=TIERS, help="run only the tasks of this tier")
     ap.add_argument("--runs", type=int, default=1, help="runs per arm and task (default 1)")
     ap.add_argument(
         "--budget",
@@ -854,7 +963,7 @@ def main(argv: list[str] | None = None) -> int:
         done = load_results(out / "results.jsonl")
     else:
         live, arm_names = not args.stub, args.arm or ["stagegate"]
-        task_ids = [t.id for t in load_tasks(args.tasks_dir, args.task)]
+        task_ids = [t.id for t in load_tasks(args.tasks_dir, args.task, args.tier)]
         runs, tasks_dir, use_judge, done = args.runs, args.tasks_dir, not args.no_judge, []
         seed = args.seed if args.seed is not None else random.SystemRandom().randrange(10**6)
     unknown = [a for a in arm_names if a not in all_arms]
@@ -877,6 +986,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.budget is None:
             print(
                 "Live runs need --budget <USD>: the harness stops starting runs there.",
+                file=sys.stderr,
+            )
+            return 2
+        missing = missing_tools(tasks.values())
+        if missing:
+            print(
+                "The graders need tools that aren't installed, so these tasks can't be graded "
+                f"fairly: {'; '.join(missing)}. Install them or leave those tasks out.",
                 file=sys.stderr,
             )
             return 2

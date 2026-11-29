@@ -26,6 +26,7 @@ def pytest_in(app: Path) -> int:
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "addopts="],
         cwd=app,
         capture_output=True,
+        env=evalrun.base_env(),  # the graders' tools (zizmor, ...) live in the harness venv
     ).returncode
 
 
@@ -33,18 +34,50 @@ def pytest_in(app: Path) -> int:
 @pytest.mark.parametrize("task_id", TASKS)
 @pytest.mark.parametrize("hidden", ["hidden_test.py", "hidden_strict_test.py"])
 def test_task_is_well_formed(task_id: str, hidden: str, tmp_path: Path) -> None:
-    """Reference solution passes each hidden set; the untouched app fails it."""
+    """Reference solution passes each hidden set and keeps the app's suite green; the untouched
+    app fails it. Tasks whose graders need a tool that isn't installed are skipped here (live
+    runs refuse to start without it)."""
     task = ROOT / "evals" / "tasks" / task_id
     spec_ = evalrun.load_tasks(ROOT / "evals" / "tasks", task_id)[0]
     assert spec_.title and spec_.brief and len(spec_.acceptance) >= 3
     assert (task / hidden).exists(), f"{task_id} has no {hidden}"
+    missing = evalrun.missing_tools([spec_])
+    if missing:
+        pytest.skip("; ".join(missing))
     for mode in ("solution", "baseline"):
         app = tmp_path / mode
-        shutil.copytree(ROOT / "examples" / "sample-app", app)
+        shutil.copytree(
+            ROOT / "examples" / spec_.app, app, ignore=shutil.ignore_patterns("__pycache__")
+        )
         if mode == "solution":
             shutil.copytree(task / "solution", app, dirs_exist_ok=True)
         shutil.copy(task / hidden, app / "tests" / "test_hidden.py")
         assert (pytest_in(app) == 0) == (mode == "solution"), f"{task_id}/{hidden}/{mode}"
+
+
+def test_every_tier_has_at_least_two_tasks() -> None:
+    tiers = [t.tier for t in evalrun.load_tasks(ROOT / "evals" / "tasks", None)]
+    assert {tier: tiers.count(tier) >= 2 for tier in evalrun.TIERS} == dict.fromkeys(
+        evalrun.TIERS, True
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [('tier = "T9"', "tier must be"), ('app = "nope"', "no app"), ("colour = 1", "unknown keys")],
+)
+def test_bad_tasks_are_rejected(tmp_path: Path, extra: str, message: str) -> None:
+    task = tmp_path / "t"
+    shutil.copytree(ROOT / "evals" / "tasks" / "csv-export", task)
+    toml = (task / "task.toml").read_text().replace('tier = "T1"\n', "")
+    (task / "task.toml").write_text(toml + f"\n{extra}\n")
+    with pytest.raises(SystemExit, match=message):
+        evalrun.load_tasks(tmp_path, None)
+
+
+def test_tier_filter() -> None:
+    tasks = evalrun.load_tasks(ROOT / "evals" / "tasks", None, "T3")
+    assert tasks and {t.tier for t in tasks} == {"T3"}
 
 
 # --------------------------------------------------------------------------- arms file
@@ -105,6 +138,17 @@ def test_pinned_pipeline_agents_inherit_the_session_model(tmp_path: Path) -> Non
     for agent in evalrun.ROLE_AGENT.values():
         assert "\nmodel: inherit\n" in (repo / ".claude" / "agents" / f"{agent}.md").read_text()
     assert (repo / ".claude" / "settings.json").read_text().count("commit-guard") == 1
+
+
+def test_infra_task_workspace_has_its_agents_pinned(tmp_path: Path) -> None:
+    arms, _ = evalrun.load_arms(ROOT / "evals" / "arms.toml")
+    task = evalrun.load_tasks(ROOT / "evals" / "tasks", "k8s-manifests")[0]
+    repo, _ = evalrun.make_workspace(tmp_path, live=False, arm=arms["stagegate-sonnet"], task=task)
+    assert repo.name == "taskboard" and (repo / "taskboard" / "web.py").exists()
+    agents = repo / ".claude" / "agents"
+    for agent in ("k8s-manifest-writer", "infra-validator", "pr-reviewer"):
+        assert "\nmodel: inherit\n" in (agents / f"{agent}.md").read_text(), agent
+    assert "\nmodel: inherit\n" not in (agents / "backend-builder.md").read_text()
 
 
 def test_work_on_main_fails_discipline(tmp_path: Path) -> None:
@@ -222,6 +266,30 @@ def test_escalation_reruns_the_builder_on_the_stronger_model(tmp_path: Path) -> 
     assert (work / "validator2.out.json").exists()
 
 
+def test_infra_task_runs_with_its_own_agents(tmp_path: Path) -> None:
+    p = run_eval(tmp_path, "--stub", "--task", "k8s-manifests", "--arm", "stagegate-sonnet")
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = results(tmp_path)["results"][0]
+    assert r["tier"] == "T3" and r["accepted"] and r["escaped"] is False
+    work = run_dir(tmp_path) / "work" / "stagegate-sonnet--k8s-manifests-1"
+    assert flag(flags(work, "builder"), "--agent") == "k8s-manifest-writer"
+    assert flag(flags(work, "validator"), "--agent") == "infra-validator"
+
+
+def test_report_per_tier(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    for task_id in ("remove-book", "task-filters"):
+        shutil.copytree(ROOT / "evals" / "tasks" / task_id, tasks / task_id)
+    p = run_eval(tmp_path, "--stub", "--tasks-dir", str(tasks), "--arm", "fable-high")
+    assert p.returncode == 0, p.stdout + p.stderr
+    summary = (run_dir(tmp_path) / "summary.md").read_text()
+    assert (
+        "| Arm | T1 | T2 |" in summary and "| fable-high | 1/1 · $0.00 | 1/1 · $0.00 |" in summary
+    )
+    single = flags(run_dir(tmp_path) / "work" / "fable-high--task-filters-1", "single")
+    assert "--agent" not in single
+
+
 def test_no_escalation_without_findings(tmp_path: Path) -> None:
     p = run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate")
     assert p.returncode == 0
@@ -281,6 +349,16 @@ def test_live_mode_needs_a_budget(tmp_path: Path) -> None:
     env = {k: v for k, v in os.environ.items() if k != "CI"}
     p = run_eval(tmp_path, "--task", "csv-export", env=env)
     assert p.returncode == 2 and "--budget" in p.stderr
+
+
+def test_live_mode_refuses_tasks_it_cannot_grade(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    shutil.copytree(ROOT / "evals" / "tasks" / "csv-export", tasks / "csv-export")
+    toml = tasks / "csv-export" / "task.toml"
+    toml.write_text(toml.read_text() + '\nrequires = ["no-such-grader-tool"]\n')
+    env = {k: v for k, v in os.environ.items() if k != "CI"}
+    p = run_eval(tmp_path, "--tasks-dir", str(tasks), "--budget", "1", env=env)
+    assert p.returncode == 2 and "csv-export needs no-such-grader-tool" in p.stderr
 
 
 def test_unknown_arm(tmp_path: Path) -> None:

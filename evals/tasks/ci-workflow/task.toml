@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "A hardened CI workflow for taskboard"
+max_turns = 50
+tier = "T3"
+app = "taskboard"
+infra = true
+builder_agent = "cicd-pipeline-builder"
+validator_agent = "infra-validator"
+requires = ["actionlint", "zizmor"]
+tools = ["Bash(actionlint*)", "Bash(zizmor*)"]
+brief = """
+Add a GitHub Actions workflow `.github/workflows/ci.yml` that tests taskboard. Don't change
+application code.
+
+- It runs on pushes to `main` and on pull requests.
+- Top-level `permissions: contents: read`, and nothing broader anywhere in the file.
+- A `concurrency` group per workflow and branch, which cancels a superseded run for pull
+  requests only (pushes to `main` always finish).
+- One job, `test`, on `ubuntu-24.04`, with `timeout-minutes` of at most 15, for Python 3.11 and
+  3.13 (a matrix; write the versions as strings).
+- Steps: check out the code without persisting credentials, set up the matrix Python, then run
+  `python -m pytest -q`.
+- Pin actions to these full commit SHAs, with the version in a comment:
+  `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1` and
+  `actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0`.
+- The file passes `actionlint` and `zizmor --offline` with no findings.
+"""
+acceptance = [
+  "AC-1: triggers are push to main and pull_request",
+  "AC-2: top-level permissions contents: read and no broader permission anywhere",
+  "AC-3: concurrency per workflow and branch, cancelling superseded pull-request runs only",
+  "AC-4: job test on ubuntu-24.04, timeout-minutes <= 15, matrix of Python '3.11' and '3.13'",
+  "AC-5: checkout without persisted credentials, setup-python with the matrix version, python -m pytest -q, actions pinned to the given SHAs",
+  "AC-6: actionlint and zizmor --offline report no findings",
+]

@@ -14,6 +14,12 @@ All notable changes are listed here. The format follows
   per accepted change, 95% confidence intervals, cost by model and model-mismatch warnings.
 - Live evals need `--budget` and stop starting runs when it's reached; `--seed` interleaves runs
   in a recorded order; `--resume` continues an interrupted run.
+- `examples/taskboard`: a small, real web app (standard library only) with a JSON API, SQLite
+  migrations, login with hashed passwords and session tokens, and its own test suite.
+- Six new eval tasks in tiers T2 (realistic features), T3 (Kubernetes manifests, a CI workflow
+  graded with actionlint and zizmor) and T4 (a data-model change with backfill, session
+  security). Tasks declare their tier, app, agents and the tools their graders need; `--tier`
+  selects a tier and the report adds a per-tier table.
 
 ### Changed
 - An eval run is now **accepted** only if the grading judge also reports 0 Critical findings

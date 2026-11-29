@@ -91,7 +91,7 @@ your credentials) but still go through permission prompts and the guards. Config
 | Layer | Where | What |
 |---|---|---|
 | Unit | `tests/unit/` | parser, each guard (130+ cases), config, renderer, installer, agents, workflows, leak check |
-| Integration | `tests/integration/` | a backend-builder cycle on `examples/sample-app` through the installed hooks; eval harness |
+| Integration | `tests/integration/` | a backend-builder cycle on `examples/sample-app` through the installed hooks; eval harness and every eval task (both apps) |
 | E2E | `tests/e2e/` | PR → read-only review → merge gate blocks red/pending/missing CI → merges when green |
 | Live (local, opt-in) | `tests/live/` | the same feature with the real `claude`, judged by hidden tests |
 | Evals | `evals/` | 5 tasks × N runs, independent validator + reviewer sessions, pass@1 |

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 title = "Remove a book from the catalogue"
 max_turns = 40
+tier = "T1"
 brief = """
 Add `Catalog.remove(isbn: str) -> Book` to bookshelf/catalog.py. It removes the book with
 that ISBN and returns it. If no book has that ISBN it raises a new exception
