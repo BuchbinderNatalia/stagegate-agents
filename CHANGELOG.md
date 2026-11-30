@@ -24,6 +24,10 @@ All notable changes are listed here. The format follows
   selects a tier and the report adds a per-tier table.
 
 ### Fixed
+- Evals: a report line `**[CRITICAL]** None.` was counted as a Critical finding, which rejected
+  a clean run in the pilot. A marker followed by "none", "nothing" or "n/a" is no longer a
+  finding. New `--regrade DIR` recomputes a run folder's verdicts from its saved reports, with
+  no model calls, so finished results can be corrected.
 - Evals: an API error (no usage credits, rate limit, overload) no longer counts as a failed task.
   The run is marked not scored, excluded from the report and retried by `--resume` (the refused
   attempt is kept), and three in a row stop the batch. Live batches first check that every model

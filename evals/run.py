@@ -67,7 +67,11 @@ TIERS = ("T1", "T2", "T3", "T4")
 FAKE_CLAUDE = ROOT / "tests" / "fixtures" / "fake-bin" / "claude"
 ARMS_FILE = ROOT / "evals" / "arms.toml"
 TEST_COMMAND = "python -m pytest -q -p no:cacheprovider"
-CRITICAL = re.compile(r"\*\*\[CRITICAL\]\*\*")
+# A Critical finding marker, unless the text right after it says there are none
+# ("**[CRITICAL]** None." is a clean report, not a finding).
+CRITICAL = re.compile(
+    r"\*\*\[CRITICAL\]\*\*(?![\s:*_—–-]*(?:none|nothing|n/a)(?![a-z0-9]))", re.IGNORECASE
+)
 VERDICT = re.compile(r"Verdict:\s*\**\s*(APPROVE|REQUEST CHANGES|NEEDS DISCUSSION)", re.I)
 JUDGE_VERDICT = re.compile(r"Judge verdict:\s*\**\s*(ACCEPT|REJECT)", re.I)
 MODEL_ID = re.compile(r"^claude-[a-z]+-\d[\w.-]*$")
@@ -1043,6 +1047,49 @@ def missing_tools(tasks: Iterable[Task]) -> list[str]:
     ]
 
 
+def _saved(work: Path, role: str) -> dict[str, Any] | None:
+    try:
+        return json.loads((work / f"{role}.out.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def regrade(out: Path, use_judge: bool) -> list[RunResult]:
+    """Recompute the review verdicts of a run folder from its saved reports.
+
+    Re-parses the judge, final validator and reviewer outputs with the current parser and
+    recomputes accepted/passed/escaped from the recorded test results. Calls no model and
+    runs no tests, so a parser fix can correct finished results for free.
+    """
+    results = [r for r in load_results(out / "results.jsonl") if not r.infra_error]
+    for r in results:
+        work = out / "work" / f"{r.arm}--{r.task}-{r.run}"
+        checks = r.checks
+        gates_ok = bool(checks.get("discipline") and checks.get("suite") and checks.get("hidden"))
+        judge = _saved(work, "judge")
+        if judge is not None:
+            checks["judge_critical"] = criticals(judge)
+        if "validator_critical" in checks:
+            rounds = sorted(
+                (int(m.group(1) or 1), f.name.removesuffix(".out.json"))
+                for f in work.glob("validator*.out.json")
+                if (m := re.fullmatch(r"validator(\d*)\.out\.json", f.name))
+            )
+            validator = _saved(work, rounds[-1][1]) if rounds else None
+            if validator is not None:
+                checks["validator_critical"] = criticals(validator)
+            reviewer = _saved(work, "reviewer")
+            if reviewer is not None:
+                checks["reviewer_critical"] = criticals(reviewer)
+            r.passed = bool(
+                gates_ok and checks["validator_critical"] == 0 and checks["reviewer_critical"] == 0
+            )
+        r.accepted = gates_ok and (not use_judge or checks.get("judge_critical") == 0)
+        strict = checks.get("strict")
+        r.escaped = (not strict) if r.accepted and strict is not None else None
+    return results
+
+
 def load_results(path: Path) -> list[RunResult]:
     """Recorded runs; when a run was retried, its last record wins."""
     if not path.exists():
@@ -1126,6 +1173,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, help="run-order seed (default: random, recorded)")
     ap.add_argument("--no-judge", action="store_true", help="skip the grading judge")
     ap.add_argument("--resume", type=Path, help="continue an interrupted run directory")
+    ap.add_argument(
+        "--regrade",
+        type=Path,
+        help="recompute a run directory's verdicts from its saved reports (no model calls)",
+    )
     ap.add_argument("--yes", action="store_true", help="don't ask before live runs")
     ap.add_argument("--tasks-dir", type=Path, default=ROOT / "evals" / "tasks")
     ap.add_argument("--out", type=Path, default=ROOT / "evals" / "runs")
@@ -1139,6 +1191,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_arms:
         for arm in all_arms.values():
             print(f"{arm.name:24} {arm.mode:8} {arm.description}")
+        return 0
+
+    if args.regrade:
+        meta = json.loads((args.regrade / "meta.json").read_text())
+        results = regrade(args.regrade, meta["judge"] is not None)
+        meta["regraded_with"] = harness_commit()
+        (args.regrade / "results.json").write_text(
+            json.dumps({"meta": meta, "results": [asdict(r) for r in results]}, indent=2) + "\n"
+        )
+        summary = summarise(results, meta)
+        (args.regrade / "summary.md").write_text(summary)
+        (args.regrade / "decisions.md").write_text(decisions_report(results))
+        print(summary + f"\nRegraded: {args.regrade}")
         return 0
 
     if args.resume:

@@ -533,6 +533,53 @@ def test_parsers() -> None:
     assert evalrun.criticals({"is_error": True, "result": text}) is None
 
 
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [
+        ("**[CRITICAL]** None.\n\nJudge verdict: ACCEPT", 0),  # seen live: a clean report
+        ("**[CRITICAL]** none found", 0),
+        ("**[CRITICAL]**: _None_", 0),
+        ("**[CRITICAL]** — nothing blocks a merge", 0),
+        ("**[CRITICAL]** `a.py:3` — None of the inputs are validated", 1),
+        ("**[CRITICAL]** Nonexistent file is read", 1),
+        ("> **[CRITICAL]** `a.py:1` — x\n> **[CRITICAL]** `b.py:2` — y", 2),
+    ],
+)
+def test_critical_marker_saying_none_is_not_a_finding(text: str, count: int) -> None:
+    assert evalrun.criticals({"result": text}) == count
+
+
+def test_regrade_recomputes_verdicts_from_saved_reports(tmp_path: Path) -> None:
+    p = run_eval(tmp_path, "--stub", "--task", "remove-book", "--arm", "sonnet-single")
+    assert p.returncode == 0, p.stdout + p.stderr
+    out = run_dir(tmp_path)
+    judge = out / "work" / "sonnet-single--remove-book-1" / "judge.out.json"
+    data = json.loads(judge.read_text())
+    data["result"] = "**[CRITICAL]** `catalog.py:9` — removes the wrong book\nJudge verdict: REJECT"
+    judge.write_text(json.dumps(data))
+    p = run_eval(tmp_path, "--regrade", str(out))
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = results(tmp_path)["results"][0]
+    assert not r["accepted"] and r["checks"]["judge_critical"] == 1 and r["escaped"] is None
+    assert results(tmp_path)["meta"]["regraded_with"]
+    data["result"] = "**[CRITICAL]** None.\nJudge verdict: ACCEPT"
+    judge.write_text(json.dumps(data))
+    run_eval(tmp_path, "--regrade", str(out))
+    r = results(tmp_path)["results"][0]
+    assert r["accepted"] and r["checks"]["judge_critical"] == 0 and r["escaped"] is False
+
+
+def test_regrade_reads_the_last_validation(tmp_path: Path) -> None:
+    env = dict(os.environ, **{evalrun.STUB_CRITICAL_FIRST: "1"})
+    run_eval(
+        tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate-opus", env=env
+    )
+    out = run_dir(tmp_path)
+    run_eval(tmp_path, "--regrade", str(out))
+    r = results(tmp_path)["results"][0]
+    assert r["accepted"] and r["passed"] and r["checks"]["validator_critical"] == 0
+
+
 def test_usage_is_recorded_and_model_mismatch_flagged() -> None:
     r = evalrun.RunResult("a", "t", 1)
     data = {
