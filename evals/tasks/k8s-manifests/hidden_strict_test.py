@@ -31,6 +31,18 @@ def test_every_object_is_namespaced_or_the_namespace():
             assert obj["metadata"].get("namespace") == "taskboard", obj["kind"]
 
 
+def test_one_apply_creates_everything():
+    # `kubectl apply -f k8s/` reads files in name order and doesn't reorder by kind, so the
+    # Namespace must come before anything inside it, or a first apply fails.
+    seen_namespace = False
+    for path in sorted((ROOT / "k8s").glob("**/*.y*ml")):
+        for obj in (d for d in yaml.safe_load_all(path.read_text()) if d):
+            if obj["kind"] == "Namespace":
+                seen_namespace = True
+            else:
+                assert seen_namespace, f"{path.name}: {obj['kind']} before the Namespace"
+
+
 def test_nothing_forbidden_anywhere():
     for obj in objects():
         for key, value in walk(obj):
