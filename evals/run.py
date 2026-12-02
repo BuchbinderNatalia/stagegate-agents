@@ -91,8 +91,17 @@ TOKEN_KEYS = {
     "cache_creation": "cache_creation_input_tokens",
 }
 MAX_API_ERRORS_IN_A_ROW = 3  # then the batch stops: retrying more won't help
-# Stub-only: the first validation reports a Critical finding, to exercise fix loops.
+# Stub-only, to exercise fix loops: "validator" or "reviewer" (optionally "*N", default 1) makes
+# that role's first N rounds report a Critical finding. "1" means "validator".
 STUB_CRITICAL_FIRST = "STAGEGATE_EVAL_STUB_CRITICAL_FIRST"
+
+
+def stub_critical(role: str) -> bool:
+    setting = os.environ.get(STUB_CRITICAL_FIRST, "")
+    target, _, count = ("validator" if setting == "1" else setting).partition("*")
+    m = re.fullmatch(r"(validator|reviewer)(\d*)", role)
+    return bool(m and m.group(1) == target and int(m.group(2) or 1) <= int(count or 1))
+
 
 STUB_VALIDATOR = """### Critical — must fix before merge
 _None._
@@ -439,13 +448,12 @@ def make_workspace(
 # --------------------------------------------------------------------------- claude calls
 def stub_transcript(task: Task, role: str) -> dict[str, Any]:
     if role.startswith("validator"):
-        first = role == "validator" and os.environ.get(STUB_CRITICAL_FIRST) == "1"
-        result = STUB_VALIDATOR_CRITICAL if first else STUB_VALIDATOR
+        result = STUB_VALIDATOR_CRITICAL if stub_critical(role) else STUB_VALIDATOR
         return {"steps": [{"tool": "Read"}], "result": result}
-    if role == "reviewer":
+    if role.startswith("reviewer"):
         return {
             "steps": [{"tool": "Bash", "command": "git diff --stat main...HEAD"}],
-            "result": STUB_REVIEWER,
+            "result": STUB_VALIDATOR_CRITICAL if stub_critical(role) else STUB_REVIEWER,
         }
     if role == "judge":
         return {
@@ -741,19 +749,41 @@ def run_pipeline(
             "validator",
         )
 
+    def review(role: str) -> dict[str, Any]:
+        return call(
+            role,
+            f"Review this branch against `{main_sha[:12]}` (the default branch). "
+            "Report in your standard format, including the Verdict line.",
+            "reviewer",
+            extra=["--allowedTools", *READ_ONLY_GIT],
+        )
+
+    # Mirrors feature-factory: fix until zero Critical from the validator, the test suite and the
+    # pr-reviewer, within the arm's fix budget. Each fix is followed by a fresh validation, and a
+    # fresh review once the validator is clean.
     builder = call("builder", builder_prompt(task), "builder", extra=builder_extra)
     validator = validate("validator")
+    reviewer: dict[str, Any] | None = None
+    reviews = 0
     max_rounds = arm.fix_loops + (1 if arm.escalate_to else 0)
-    while result.fix_rounds < max_rounds and (
-        (criticals(validator) or 0) > 0 or not run_pytest(repo)
-    ):
+    while True:
+        if (criticals(validator) or 0) > 0 or not run_pytest(repo):
+            source, report = task.validator_agent, validator
+        else:
+            reviews += 1
+            reviewer = review("reviewer" if reviews == 1 else f"reviewer{reviews}")
+            if not criticals(reviewer):
+                break
+            source, report = task.agents["reviewer"], reviewer
+        if result.fix_rounds >= max_rounds:
+            break
         escalate = bool(arm.escalate_to) and result.fix_rounds == arm.fix_loops
         result.fix_rounds += 1
         result.escalated = result.escalated or escalate
         call(
             f"fix{result.fix_rounds}",
-            f"The {task.validator_agent} reviewed your work on branch feat/{task.id} for "
-            f"this brief:\n\n{task.brief}\n\nIts report:\n\n{validator.get('result', '')}\n\n"
+            f"The {source} reviewed your work on branch feat/{task.id} for "
+            f"this brief:\n\n{task.brief}\n\nIts report:\n\n{report.get('result', '')}\n\n"
             "Fix every Critical finding and any failing test on the same branch, run the whole "
             f"test suite, and commit. Do not push. {HEADLESS}",
             "builder",
@@ -761,13 +791,10 @@ def run_pipeline(
             extra=builder_extra,
         )
         validator = validate(f"validator{result.fix_rounds + 1}")
-    reviewer = call(
-        "reviewer",
-        f"Review this branch against `{main_sha[:12]}` (the default branch). "
-        "Report in your standard format, including the Verdict line.",
-        "reviewer",
-        extra=["--allowedTools", *READ_ONLY_GIT],
-    )
+        reviewer = None
+    if reviewer is None:
+        reviews += 1
+        reviewer = review("reviewer" if reviews == 1 else f"reviewer{reviews}")
     verdict = VERDICT.search(str(reviewer.get("result", "")))
     return {
         "builder_error": bool(builder.get("is_error")),
@@ -1054,6 +1081,16 @@ def _saved(work: Path, role: str) -> dict[str, Any] | None:
         return None
 
 
+def _last_round(work: Path, role: str) -> str:
+    """The latest saved round of a role: `validator`, `validator2`, ... -> the highest."""
+    rounds = sorted(
+        (int(m.group(1) or 1), f.name.removesuffix(".out.json"))
+        for f in work.glob(f"{role}*.out.json")
+        if (m := re.fullmatch(rf"{role}(\d*)\.out\.json", f.name))
+    )
+    return rounds[-1][1] if rounds else role
+
+
 def regrade(out: Path, use_judge: bool) -> list[RunResult]:
     """Recompute the review verdicts of a run folder from its saved reports.
 
@@ -1070,15 +1107,10 @@ def regrade(out: Path, use_judge: bool) -> list[RunResult]:
         if judge is not None:
             checks["judge_critical"] = criticals(judge)
         if "validator_critical" in checks:
-            rounds = sorted(
-                (int(m.group(1) or 1), f.name.removesuffix(".out.json"))
-                for f in work.glob("validator*.out.json")
-                if (m := re.fullmatch(r"validator(\d*)\.out\.json", f.name))
-            )
-            validator = _saved(work, rounds[-1][1]) if rounds else None
+            validator = _saved(work, _last_round(work, "validator"))
             if validator is not None:
                 checks["validator_critical"] = criticals(validator)
-            reviewer = _saved(work, "reviewer")
+            reviewer = _saved(work, _last_round(work, "reviewer"))
             if reviewer is not None:
                 checks["reviewer_critical"] = criticals(reviewer)
             r.passed = bool(

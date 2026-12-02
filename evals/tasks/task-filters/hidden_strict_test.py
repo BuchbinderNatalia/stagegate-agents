@@ -47,3 +47,10 @@ def test_total_respects_every_filter(board):
 
 def test_invalid_values_still_need_auth(board):
     assert board.get("/api/tasks?status=bad", token="nope").status == 401
+
+
+@pytest.mark.parametrize("arg", ["limit", "offset"])
+def test_very_long_numbers_are_a_client_error_not_a_crash(board, arg):
+    # Python 3.11+ int() refuses strings over 4300 digits with a plain ValueError.
+    for value in ["9" * 5000, "-" + "9" * 5000]:
+        assert board.get(f"/api/tasks?{arg}={value}").status in (200, 400)
