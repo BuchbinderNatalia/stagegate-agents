@@ -254,16 +254,48 @@ def test_arms_are_compared_on_the_same_tasks(tmp_path: Path) -> None:
 
 
 def test_escalation_reruns_the_builder_on_the_stronger_model(tmp_path: Path) -> None:
+    # Fails validation 3 times: two fix rounds on the arm's model, then one on the stronger one.
+    env = dict(os.environ, **{evalrun.STUB_CRITICAL_FIRST: "validator*3"})
+    p = run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate", env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = results(tmp_path)["results"][0]
+    assert r["escalated"] and r["fix_rounds"] == 3 and r["accepted"]
+    assert r["checks"]["validator_critical"] == 0  # the last validation is the one recorded
+    work = run_dir(tmp_path) / "work" / "stagegate-escalate--csv-export-1"
+    assert flag(flags(work, "fix1"), "--model") == "claude-sonnet-5-5"
+    fix = flags(work, "fix3")
+    assert flag(fix, "--model") == "claude-fable-5-2" and flag(fix, "--agent") == "backend-builder"
+    assert (work / "validator4.out.json").exists()
+
+
+def test_a_fix_round_clears_the_validator_without_escalating(tmp_path: Path) -> None:
     env = dict(os.environ, **{evalrun.STUB_CRITICAL_FIRST: "1"})
     p = run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate", env=env)
     assert p.returncode == 0, p.stdout + p.stderr
     r = results(tmp_path)["results"][0]
-    assert r["escalated"] and r["fix_rounds"] == 1 and r["accepted"]
-    assert r["checks"]["validator_critical"] == 0  # the second validation is the one recorded
-    work = run_dir(tmp_path) / "work" / "stagegate-escalate--csv-export-1"
-    fix = flags(work, "fix1")
-    assert flag(fix, "--model") == "claude-fable-5-2" and flag(fix, "--agent") == "backend-builder"
-    assert (work / "validator2.out.json").exists()
+    assert r["fix_rounds"] == 1 and not r["escalated"] and r["accepted"]
+
+
+def test_reviewer_critical_goes_back_to_the_builder(tmp_path: Path) -> None:
+    # A reviewer's Critical finding must be fixed, not just reported.
+    env = dict(os.environ, **{evalrun.STUB_CRITICAL_FIRST: "reviewer"})
+    p = run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-sonnet", env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = results(tmp_path)["results"][0]
+    assert r["fix_rounds"] == 1 and r["checks"]["reviewer_critical"] == 0 and r["passed"]
+    work = run_dir(tmp_path) / "work" / "stagegate-sonnet--csv-export-1"
+    assert flag(flags(work, "fix1"), "--agent") == "backend-builder"
+    assert (work / "validator2.out.json").exists() and (work / "reviewer2.out.json").exists()
+    regraded = evalrun.regrade(run_dir(tmp_path), use_judge=True)[0]
+    assert regraded.checks["reviewer_critical"] == 0  # regrade reads the last review too
+
+
+def test_fix_budget_runs_out_with_the_finding_still_open(tmp_path: Path) -> None:
+    env = dict(os.environ, **{evalrun.STUB_CRITICAL_FIRST: "reviewer*9"})
+    p = run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-sonnet", env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = results(tmp_path)["results"][0]
+    assert r["fix_rounds"] == 2 and r["checks"]["reviewer_critical"] == 1 and not r["passed"]
 
 
 def test_infra_task_runs_with_its_own_agents(tmp_path: Path) -> None:
@@ -380,10 +412,10 @@ def test_api_errors_are_not_scored(tmp_path: Path) -> None:
 
 
 def test_a_refused_escalation_is_not_scored(tmp_path: Path) -> None:
-    env = no_credits_for("claude-fable-5-2") | {evalrun.STUB_CRITICAL_FIRST: "1"}
+    env = no_credits_for("claude-fable-5-2") | {evalrun.STUB_CRITICAL_FIRST: "validator*3"}
     run_eval(tmp_path, "--stub", "--task", "csv-export", "--arm", "stagegate-escalate", env=env)
     r = results(tmp_path)["results"][0]
-    assert r["infra_error"] and r["escalated"] and "fix1" in r["error"]
+    assert r["infra_error"] and r["escalated"] and "fix3" in r["error"]
 
 
 def test_repeated_api_errors_stop_the_batch(tmp_path: Path) -> None:
