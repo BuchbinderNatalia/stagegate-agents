@@ -26,3 +26,7 @@ jobs:
         with:
           fail-on-severity: moderate
           deny-licenses: GPL-2.0-only, GPL-3.0-only, AGPL-3.0-only, AGPL-3.0-or-later
+          # trufflehog (AGPL-3.0) only runs as a CI scanner: it is not shipped with, linked into
+          # or modified by this project, so its license puts no terms on stagegate's code.
+          # The deny list still applies to everything else, including any other version bump.
+          allow-dependencies-licenses: pkg:githubactions/trufflesecurity/trufflehog
