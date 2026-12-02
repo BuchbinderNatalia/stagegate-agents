@@ -46,6 +46,9 @@ a Critical finding open.
 Show validator results and every changed file. Ask exactly:
 > "Ready to open the PR? Reply **'yes'**, or describe what to fix."
 - yes → push, `gh pr create`, run **pr-reviewer**, print its verdict.
+  A Critical finding from pr-reviewer reopens step 6: route it to the agent that owns the file,
+  re-run the checks and the validator, push, and run pr-reviewer again. Never hand the PR to the
+  human for merge with a Critical finding open.
 
 ### STEP 8 — Pre-merge reminders for the human
 - After merge, read the plan in the pipeline's plan job before approving the apply; look for

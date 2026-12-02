@@ -67,6 +67,9 @@ Show: validator summary, every changed file, Important/Minor findings. Ask the h
 and the tests locally (`{{ cmd.test }}`), then ask exactly:
 > "Local check done? Ready to open the PR? Reply **'yes'**, or describe what to fix."
 - yes → push the branch, open a PR (`gh pr create`), run **pr-reviewer** on it, print its verdict.
+  A Critical finding from pr-reviewer reopens step 10: route it to the agent that owns the file,
+  re-run the checks and the validator, push, and run pr-reviewer again. Never hand the PR to the
+  human for merge with a Critical finding open.
 - fix → route to the right builder, re-run the validator, return to step 11.
 
 The PR merges only when every CI check is green (the merge gate blocks `gh pr merge` otherwise)

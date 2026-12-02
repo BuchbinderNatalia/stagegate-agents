@@ -41,6 +41,8 @@ All notable changes are listed here. The format follows
 ### Changed
 - An eval run is now **accepted** only if the grading judge also reports 0 Critical findings
   (`--no-judge` skips it). Pipeline runs still record the v0.1 `passed` result.
+- Pipeline eval setups get 2 fix rounds (`fix_loops = 2`); escalation setups use the stronger
+  model for one more round after those.
 
 ## [0.1.0] - 2026-11-20
 
