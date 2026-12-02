@@ -14,7 +14,7 @@ steps and automatic checks stop unsafe actions, like publishing a password or me
 |---|---|
 | Changes shipped with it on the [StarPulse](https://starpulse.dev) platform | **56** |
 | Live AI test runs passed (hidden acceptance tests, independent reviewers) | **15 / 15** |
-| Automated tests guarding the project itself | **280+** |
+| Automated tests guarding the project itself | **360+** |
 | Secrets in the code history (checked by 3 independent scanners) | **0** |
 | OpenSSF security score (November 2026) | **7.1 / 10** |
 
@@ -139,7 +139,7 @@ file, [`stagegate.toml`](templates/stagegate.toml).
 
 ## Quality
 
-- **260+ offline tests:** unit tests for every guard and script, an integration test that runs a
+- **360+ offline tests:** unit tests for every guard and script, an integration test that runs a
   builder cycle on the sample app through the real installed hooks, and an end-to-end test of
   PR → review → merge gate. A fake `claude` and fake `gh` make them free and deterministic.
 - **Success-rate evals** ([`evals/`](evals/run.py)): 11 tasks in four tiers, from routine changes
